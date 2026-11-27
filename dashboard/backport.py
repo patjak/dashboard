@@ -701,11 +701,22 @@ class Backporter:
         async def check(proposal) -> list[str]:
             shutil.rmtree(ws.b, ignore_errors=True)
             shutil.copytree(b0, ws.b)
-            problems = backport_ai.apply_edits(ws, proposal.edits)
+            # No edits, only dropped hunks, is a valid answer: a deliberate partial backport. Without
+            # either, the dropped-hunk check below says what's missing.
+            if proposal.edits:
+                problems = backport_ai.apply_edits(ws, proposal.edits)
+                if problems:
+                    return problems
+            explained, problems = backport_ai.unexplained_drops(ws, proposal.dropped, proposal.edits)
             if problems:
                 return problems
+            state["dropped"] = explained
+            state["adapted"] = sorted(backport_ai.adapted_hunks(ws, proposal.edits))
             text = await backport_ai.build_patch(ws, original, proposal.note, user)
             if "\ndiff --git " not in text:
+                if explained:
+                    return ["With these hunks dropped nothing of the fix is left. If it doesn't apply to this "
+                            "kernel at all, call give_up and say why."]
                 return ["These edits change nothing. If the fix is already in the SUSE code, call give_up and "
                         "say where; otherwise make the edits that apply the fix."]
             patch_path.write_text(text)
@@ -733,21 +744,40 @@ class Backporter:
             if isinstance(result, str):
                 patch_path.write_text(original)
                 self.ui.log(f"  The assistant gave up: {result}", "yellow")
+                if len(session.messages) > 2:  # it got as far as working on it
+                    await self.ask_about(session)
                 return None
             self.ui.log("  Adapted patch applies" + (" and compiles." if self.ollama.compile_check else "."),
                         "bold green")
             self.ui.log(f"    note: {result.note}")
             for e in result.edits:
                 self.ui.log(f"    {e.get('file')}: {e.get('why', '')}")
+            dropped = state.get("dropped", [])
+            total = sum(len(v) for v in ws.failed.values())
+            if adapted := state.get("adapted"):
+                self.ui.log(f"  Adapted {len(adapted)} of {total} failed hunk(s): "
+                            + ", ".join(f"{file} #{n}" for file, n in adapted), "green")
+            if dropped:
+                self.ui.log(f"  Dropped {len(dropped)} of {total} failed hunk(s); this is a partial backport:",
+                            "bold yellow")
+                for file, n, function, reason in dropped:
+                    self.ui.log(f"    {file} #{n}{f' ({function})' if function else ''}: {reason}", "yellow")
             _, diff = await run(ws.work, "diff", "-u", str(ws.work / "upstream.patch"), str(patch_path))
-            choices = [("c", "commit"), ("v", "view"), ("e", "edit by hand"), ("r", "retry with a hint"),
-                       ("d", "discard")]
+            await self.ask_about(session)
+            choices = [("c", "commit"), ("v", "view"), ("q", "ask about it"), ("e", "edit by hand"),
+                       ("r", "retry with a hint"), ("d", "discard")]
             while True:
                 key = await self.ui.ask("Use the adapted patch?", choices, "v")
+                if key == "q":
+                    await self.ask_about(session)
+                    continue
                 if key != "v":
                     break
+                dropped_text = "".join(f"{file} #{n} ({function}): {reason}\n"
+                                       for file, n, function, reason in state.get("dropped", []))
                 await self.ui.view(f"{sha[:12]} adapted",
-                                   f"=== change against the upstream patch\n{diff}\n\n=== adapted patch\n"
+                                   (f"=== dropped hunks\n{dropped_text}\n" if dropped_text else "")
+                                   + f"=== change against the upstream patch\n{diff}\n\n=== adapted patch\n"
                                    f"{patch_path.read_text(errors='replace')}")
             if key == "c":
                 try:
@@ -764,6 +794,21 @@ class Backporter:
                 continue
             patch_path.write_text(original)
             return None
+
+    async def ask_about(self, session) -> None:
+        """Questions about the backport, answered in the assistant's own conversation."""
+        while True:
+            question = (await self.ui.text("Ask about this backport (empty line to continue):")).strip()
+            if not question:
+                return
+            self.ui.log(f"  you: {question}", "bold cyan")
+            try:
+                answer = await session.ask(question)
+            except Exception as exc:  # a failing server shouldn't end the backport
+                self.ui.log(f"  (no answer: {exc})", "yellow")
+                return
+            for line in answer.splitlines() or [""]:
+                self.ui.log(f"  {line}", "cyan")
 
     async def compile_check(self, ws) -> tuple[bool, list[str]]:
         """Build the adapted patch's .c files; (ok, error lines)."""

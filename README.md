@@ -196,9 +196,19 @@ The failure menu has two extra helpers:
   - **Checked.** The rebuilt patch is checked with sequence-patch and, with
     `compile_check`, by building the touched objects. Problems go back to the
     model, for up to `attempts` tries.
+  - **No silent drops.** A failed hunk whose change isn't in the result counts
+    as dropped. Each dropped hunk must be listed by the model with a reason
+    (e.g. the function doesn't exist in this kernel), or the proposal is
+    rejected. The review shows "Dropped n of m failed hunks; this is a partial
+    backport" with every hunk and its reason.
   - **Reviewed.** You see the result and the change against the upstream
     patch, then commit, edit by hand, retry with a hint, or discard.
     Nothing is committed without you.
+  - **Questions.** When the session ends, whether with an adapted patch or by
+    giving up, a prompt opens: "Ask about this backport". The model answers in
+    the same conversation, so it remembers what it looked at, and it can look
+    up more code (read-only). An empty line continues; `(q) ask about it` in
+    the review menu comes back to it.
 
 `num_ctx = 0` uses the model's full context window. It is one value for all
 requests because Ollama reloads the model when it changes. On a machine

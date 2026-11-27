@@ -358,7 +358,7 @@ def test_ai_adapts_a_failing_patch(world):
         FakeOllama.call("propose_edits", edits=[wrong], note="first try"),
         FakeOllama.call("propose_edits", edits=[right], note="keep the old line 5 wording"),
     ]
-    porter, ui, fake = ai_porter(world, replies, ["i", "v", "c"])
+    porter, ui, fake = ai_porter(world, replies, ["i", "", "v", "c"])
     outcomes = asyncio.run(porter.backport([world["b"]]))
     assert [o.result for o in outcomes] == ["adapted"]
     assert ui.questions[0][1][:2] == ["p", "i"]
@@ -384,7 +384,7 @@ def test_ai_adapts_a_failing_patch(world):
 
 
 def test_ai_gives_up_then_skip(world):
-    porter, ui, _ = ai_porter(world, [FakeOllama.call("give_up", reason="needs the new locking first")], ["i", "s"])
+    porter, ui, _ = ai_porter(world, [FakeOllama.call("give_up", reason="needs the new locking first")], ["i", "", "s"])
     outcomes = asyncio.run(porter.backport([world["b"]]))
     assert [o.result for o in outcomes] == ["skipped"]
     assert any("gave up: needs the new locking first" in line for line in ui.lines)
@@ -393,7 +393,7 @@ def test_ai_gives_up_then_skip(world):
 
 def test_ai_budget_limits_the_tools(world):
     lookups = [FakeOllama.call("find_symbol", tree="suse", name=n) for n in ("bar", "foo", "line")]
-    porter, ui, fake = ai_porter(world, [*lookups, FakeOllama.call("give_up", reason="enough")], ["i", "s"])
+    porter, ui, fake = ai_porter(world, [*lookups, FakeOllama.call("give_up", reason="enough")], ["i", "", "s"])
     asyncio.run(porter.backport([world["b"]]))
     assert len(fake.requests[2]["tools"]) == len(backport_ai.TOOLS)
     assert {t["function"]["name"] for t in fake.requests[3]["tools"]} == {"propose_edits", "give_up"}
@@ -442,7 +442,7 @@ def test_patch_helpers():
 
 
 def test_ai_checks_model_capabilities(world):
-    porter, ui, fake = ai_porter(world, [FakeOllama.call("give_up", reason="x")], ["i", "s"])
+    porter, ui, fake = ai_porter(world, [FakeOllama.call("give_up", reason="x")], ["i", "", "s"])
     fake.capabilities = ["completion", "tools"]  # e.g. qwen3-coder: no thinking
     asyncio.run(porter.backport([world["b"]]))
     assert fake.requests[0]["think"] is False
@@ -461,12 +461,13 @@ def test_edits_sent_as_a_json_string(world):
     raw_tabs = json.dumps([right]).replace("\\t", "\t")
     replies = [FakeOllama.call("propose_edits", edits="not json", note="n"),
                FakeOllama.call("propose_edits", edits=raw_tabs, note="n")]
-    porter, ui, fake = ai_porter(world, replies, ["i", "c"])
+    porter, ui, fake = ai_porter(world, replies, ["i", "", "c"])
     outcomes = asyncio.run(porter.backport([world["b"]]))
     assert [o.result for o in outcomes] == ["adapted"]
     assert "isn't valid JSON" in fake.requests[1]["messages"][-1]["content"]
     transcript = json.loads((porter.scratch / "assistant" / "transcript.json").read_text())
-    assert transcript[0]["role"] == "system" and transcript[-1]["role"] == "assistant"
+    assert transcript[0]["role"] == "system"
+    assert transcript[-1]["role"] == "tool" and transcript[-1]["content"].startswith("Accepted")
 
 
 def test_normalize_edits():
@@ -487,7 +488,7 @@ def test_repeated_lookups_get_a_pointer(world):
         FakeOllama.call("read_lines", tree="suse", file="drivers/bar.c", start=8, end=14),  # partly new
         FakeOllama.call("give_up", reason="done"),
     ]
-    porter, ui, fake = ai_porter(world, replies, ["i", "s"])
+    porter, ui, fake = ai_porter(world, replies, ["i", "", "s"])
     asyncio.run(porter.backport([world["b"]]))
     results = [m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"]
     assert results[0].startswith("[lookup #1]")
@@ -504,7 +505,7 @@ def test_ai_may_edit_other_files_and_create_new_ones(world):
     bad = {"file": "drivers/nope.c", "old": "x", "new": "y", "why": "w"}
     replies = [FakeOllama.call("propose_edits", edits=[right, bad], note="n"),
                FakeOllama.call("propose_edits", edits=[right, header, new_file], note="also a header")]
-    porter, ui, fake = ai_porter(world, replies, ["i", "c"])
+    porter, ui, fake = ai_porter(world, replies, ["i", "", "c"])
     outcomes = asyncio.run(porter.backport([world["b"]]))
     assert [o.result for o in outcomes] == ["adapted"]
     assert "drivers/nope.c doesn't exist; to create it, leave 'old' empty" in \
@@ -537,10 +538,10 @@ def test_no_op_edits_are_rejected(world):
     same = {"file": "drivers/bar.c", "old": OLD5, "new": OLD5, "why": "already fixed"}
     replies = [FakeOllama.call("propose_edits", edits=[same], note="nothing"),
                FakeOllama.call("give_up", reason="the fix is already there")]
-    porter, ui, fake = ai_porter(world, replies, ["i", "s"])
+    porter, ui, fake = ai_porter(world, replies, ["i", "", "s"])
     outcomes = asyncio.run(porter.backport([world["b"]]))
     assert [o.result for o in outcomes] == ["skipped"]
-    assert "These edits change nothing" in fake.requests[1]["messages"][-1]["content"]
+    assert "edit 1 changes nothing" in fake.requests[1]["messages"][-1]["content"]
 
 
 
@@ -654,7 +655,7 @@ def test_compile_errors_go_to_the_assistant(world):
     f = commit_file(linux, "drivers/foo.c", current.replace("line 15\n", "line 15\nBROKEN\n"),
                     "foo: add something that doesn't build")
     git(linux, "tag", "v7.1-rc5")
-    porter, ui, fake = ai_porter(world, [FakeOllama.call("give_up", reason="needs a new API")], ["i", "s"])
+    porter, ui, fake = ai_porter(world, [FakeOllama.call("give_up", reason="needs a new API")], ["i", "", "s"])
     asyncio.run(porter.backport([f]))
     assert ui.questions[0][1][:2] == ["i", "k"]
     brief = fake.requests[0]["messages"][1]["content"]
@@ -665,3 +666,136 @@ def test_unbuildable_objects_are_skipped(world):
     porter, ui, _ = run_backport(world, [world["a"]], ["y"])
     ok, errors = asyncio.run(porter.compile_files(["drivers/none.c", "drivers/foo.c"]))
     assert ok and errors == []
+
+
+
+def test_questions_after_an_adapted_backport(world):
+    right = {"file": "drivers/bar.c", "old": OLD5, "new": "bar line number 5 fixed\n", "why": "w"}
+    replies = [
+        FakeOllama.call("propose_edits", edits=[right], note="kept the old wording"),
+        # First question: it looks something up, then answers.
+        FakeOllama.call("read_lines", tree="upstream_before", file="drivers/bar.c", start=4, end=6),
+        {"role": "assistant", "content": "Upstream renamed line 5 in P; SUSE lacks P,\nso I edited the old line."},
+        # Second question, asked later from the review menu.
+        {"role": "assistant", "content": "No, nothing else is needed."},
+    ]
+    porter, ui, fake = ai_porter(world, replies, ["i", "Why did you change line 5?", "", "q",
+                                                  "Anything else needed?", "", "c"])
+    outcomes = asyncio.run(porter.backport([world["b"]]))
+    assert [o.result for o in outcomes] == ["adapted"]
+    assert "q" in ui.questions[-1][1]
+    asked = fake.requests[1]["messages"]
+    assert asked[-2]["role"] == "tool" and asked[-2]["content"].startswith("Accepted")
+    assert asked[-1]["role"] == "user" and "Why did you change line 5?" in asked[-1]["content"]
+    assert {t["function"]["name"] for t in fake.requests[1]["tools"]}.isdisjoint({"propose_edits", "give_up"})
+    assert "  Upstream renamed line 5 in P; SUSE lacks P," in ui.lines and "  so I edited the old line." in ui.lines
+    assert "  No, nothing else is needed." in ui.lines
+    assert any("you: Anything else needed?" in line for line in ui.lines)
+
+
+def test_questions_after_giving_up(world):
+    replies = [FakeOllama.call("give_up", reason="needs P first"),
+               {"role": "assistant", "content": "P renames line 5, which the fix builds on."}]
+    porter, ui, fake = ai_porter(world, replies, ["i", "What does P change?", "", "s"])
+    asyncio.run(porter.backport([world["b"]]))
+    assert "  P renames line 5, which the fix builds on." in ui.lines
+    assert fake.requests[1]["messages"][-2] == {"role": "tool", "content": "Noted.", "tool_name": "give_up"}
+
+
+
+def test_dropped_hunks_need_a_reason_and_are_shown(world):
+    linux = Path(world["cfg"].linux_git)
+    git(linux, "checkout", "-q", "master")
+    current = (linux / "drivers" / "bar.c").read_text()
+    # Two hunks: line 5 fails on SUSE (it lacks P and B), line 18 applies.
+    g = commit_file(linux, "drivers/bar.c",
+                    current.replace("bar line number 5 fixed\n", "bar line number 5 changed\n")
+                    .replace("bar line number 18\n", "bar line number 18 changed\n"), "bar: change lines 5 and 18")
+    git(linux, "tag", "v7.1-rc6")
+    replies = [
+        # Leaves hunk 1 out without saying why: rejected.
+        FakeOllama.call("propose_edits", edits=[], note="partial"),
+        # Says why: accepted, the patch keeps only the hunk that applied.
+        FakeOllama.call("propose_edits", edits=[], note="only line 18; line 5 is P's",
+                        dropped=[{"file": "drivers/bar.c", "hunk": 1, "reason": "line 5 comes from P, not here"}]),
+    ]
+    porter, ui, fake = ai_porter(world, replies, ["i", "", "c"])
+    outcomes = asyncio.run(porter.backport([g]))
+    assert [o.result for o in outcomes] == ["adapted"]
+    rejected = fake.requests[1]["messages"][-1]["content"]
+    assert "These failed hunks aren't in your result: drivers/bar.c hunk #1" in rejected
+    assert any("Dropped 1 of 1 failed hunk(s); this is a partial backport" in line for line in ui.lines)
+    assert any("drivers/bar.c #1" in line and "line 5 comes from P, not here" in line for line in ui.lines)
+    patch = (porter.worktree / "patches.suse" / "bar-change-lines-5-and-18.patch").read_text()
+    assert "+bar line number 18 changed" in patch and "line number 5 changed" not in patch
+    assert "[me: only line 18; line 5 is P's]" in patch
+
+
+def test_dropped_hunks_detection():
+    ws = backport_ai.Workspace(Path("/"), Path("/nonexistent"), Path("/"), "x", "6.12", Path("/"), [], {})
+    assert backport_ai.dropped_hunks(ws) == []
+    hunk = "@@ -1,3 +1,3 @@ static int f(void)\n ctx\n-old line here\n+new line here\n+}\n"
+    assert backport_ai.hunk_header(hunk) == "static int f(void)"
+
+
+
+def test_show_suse_patch(world, tmp_path):
+    porter, _, _ = run_backport(world, [world["a"]], ["y"])
+    ws = backport_ai.Workspace(tmp_path, tmp_path / "w", Path(world["cfg"].linux_git), world["b"], "6.12",
+                               porter.worktree, [], {})
+    tools = backport_ai.CodeTools(ws, set(), set())
+
+    def call(**args):
+        return asyncio.run(tools.call("show_suse_patch", args))
+
+    full = call(name="foo-fix-line-10.patch")
+    assert full.startswith("From ") and "+line 10 fixed" in full
+    assert call(name="patches.suse/foo-fix-line-10.patch") == full
+    part = call(name="foo-fix-line-10.patch", file="drivers/foo.c")
+    assert "Subject: foo: fix line 10" in part and "diff --git a/drivers/foo.c" in part
+    assert "doesn't touch drivers/bar.c" in call(name="foo-fix-line-10.patch", file="drivers/bar.c")
+    assert call(name="nope.patch").startswith("error: no SUSE patch nope.patch")
+    assert call(name="../../etc/passwd").startswith("error: bad path")
+    assert "show_suse_patch" in {t["function"]["name"] for t in backport_ai.TOOLS}
+
+
+
+def test_adapted_hunks_are_not_dropped(world):
+    # The edit adapts hunk 1 differently from upstream ("…, but different"): adapted, not dropped.
+    adapted = {"file": "drivers/bar.c", "old": OLD5, "new": "bar line number 5 fixed, but different\n", "why": "w"}
+    porter, ui, fake = ai_porter(world, [FakeOllama.call("propose_edits", edits=[adapted], note="n")], ["i", "", "c"])
+    outcomes = asyncio.run(porter.backport([world["b"]]))
+    assert [o.result for o in outcomes] == ["adapted"]
+    assert any("Adapted 1 of 1 failed hunk(s): drivers/bar.c #1" in line for line in ui.lines)
+    assert not any("partial backport" in line for line in ui.lines)
+
+
+def test_failed_hunks_come_from_patch_not_the_capped_report(world, tmp_path):
+    base = tmp_path / "base"
+    (base / "f").mkdir(parents=True)
+    (base / "f" / "x.c").write_text("".join(f"line {i}\n" for i in range(1, 40)))
+    upstream = "".join(f"line {i}\n" for i in range(1, 40))
+    changed = upstream.replace("line 5\n", "line 5 x\n").replace("line 30\n", "line 30 x\n")
+    (tmp_path / "u").mkdir()
+    (tmp_path / "u" / "x.c").write_text(upstream.replace("line 30\n", "line thirty\n"))  # hunk 2 won't apply
+    (tmp_path / "v").mkdir()
+    (tmp_path / "v" / "x.c").write_text(changed.replace("line 30 x\n", "line thirty x\n"))
+    diff = subprocess.run(["diff", "-u", "--label", "a/f/x.c", "--label", "b/f/x.c", "u/x.c", "v/x.c"],
+                          cwd=tmp_path, capture_output=True, text=True).stdout
+    text = "From x\nSubject: s\n\n---\ndiff --git a/f/x.c b/f/x.c\n" + diff
+    ws = asyncio.run(backport_ai.prepare_workspace(base, tmp_path / "work", tmp_path, "x", "6.12", tmp_path,
+                                                   text, report=["Patch p FAILED"]))  # a cut-off report
+    assert ws.failed == {"f/x.c": {2}}
+
+
+
+def test_hunk_in_a_missing_function_is_not_adapted(tmp_path):
+    work = tmp_path / "work"
+    (work / "b0" / "d").mkdir(parents=True)
+    (work / "b0" / "d" / "x.c").write_text("int present(void)\n{\n\tint a;\n\tcommon();\n\treturn a;\n}\n")
+    hunks = ["@@ -1,4 +1,4 @@ int present(void)\n \tint a;\n-\tcommon();\n+\tcommon2();\n",
+             "@@ -9,4 +9,4 @@ int missing(void)\n \tint a;\n-\tcommon();\n+\tcommon3();\n"]
+    ws = backport_ai.Workspace(tmp_path, work, tmp_path, "x", "6.12", tmp_path,
+                               [backport_ai.FilePatch("d/x.c", "", hunks)], {"d/x.c": {1, 2}})
+    edit = {"file": "d/x.c", "old": "\tcommon();\n", "new": "\tcommon2();\n"}
+    assert backport_ai.adapted_hunks(ws, [edit]) == {("d/x.c", 1)}

@@ -57,7 +57,8 @@ def failed_hunks(report: list[str]) -> dict[str, set[int]]:
     out: dict[str, set[int]] = {}
     current = None
     for line in report:
-        if m := re.match(r"\s*(?:File (\S+) FAILED|checking file (\S+))", line):
+        # rapidquilt: "File X FAILED"; patch(1): "checking file X" (dry run) or "patching file X"
+        if m := re.match(r"\s*(?:File (\S+) FAILED|(?:checking|patching) file '?([^'\s]+)'?)", line):
             current = m.group(1) or m.group(2)
         elif current and (m := re.match(r"\s*Hunk #(\d+)(?::)? FAILED", line)):
             out.setdefault(current, set()).add(int(m.group(1)))
@@ -115,10 +116,11 @@ async def prepare_workspace(base: Path, work: Path, linux: Path, fix: str, base_
     # Apply what applies; drop the rejects (the model works on those).
     _, out = await run(work / "b", "patch", "-p1", "--force", "--no-backup-if-mismatch", "--reject-file=-",
                        "-i", str(patch_file))
-    ws = Workspace(base, work, linux, fix, base_version, worktree, files, failed_hunks(report), out)
+    # patch(1) on copies of the very same files is complete and exact; the report shown to the
+    # user is capped, so it only fills in if patch(1) said nothing.
+    ws = Workspace(base, work, linux, fix, base_version, worktree, files, failed_hunks(out.splitlines()), out)
     if not ws.failed:
-        # The report didn't say; trust patch(1) on the copies.
-        ws.failed = failed_hunks(out.splitlines())
+        ws.failed = failed_hunks(report)
     return ws
 
 
@@ -419,10 +421,28 @@ class CodeTools:
         head = f"{len(ordered)} SUSE patches touch {file}" + (", the last 40:" if len(ordered) > 40 else ":")
         return _cap("\n".join([head, *rows]) if rows else f"No SUSE patch touches {file}.")
 
+    async def show_suse_patch(self, name: str, file: str = "") -> str:
+        """A SUSE patch from the series (header and diff), optionally only its part for one file."""
+        name = self._safe(name)
+        candidates = [name] if name.startswith("patches.") else \
+            [f"{d.name}/{name}" for d in sorted(self.ws.worktree.glob("patches.*")) if d.is_dir()]
+        path = next((self.ws.worktree / c for c in candidates if (self.ws.worktree / c).is_file()), None)
+        if path is None or not path.resolve().is_relative_to(self.ws.worktree.resolve()):
+            raise ValueError(f"no SUSE patch {name}; suse_patches_for lists the ones touching a file")
+        text = path.read_text(errors="replace")
+        if file:
+            file = self._safe(file)
+            header, parts = split_patch(text)
+            wanted = [p.text for p in parts if p.path == file]
+            if not wanted:
+                raise ValueError(f"{name} doesn't touch {file}; it touches {', '.join(p.path for p in parts)}")
+            text = header.split("\n---\n", 1)[0] + "\n---\n" + "".join(wanted)
+        return _cap(text, "pass file= to see only one file's part")
+
     async def call(self, name: str, args: dict) -> str:
         fn = {"get_function": self.get_function, "find_symbol": self.find_symbol, "read_lines": self.read_lines,
               "get_definition": self.get_definition, "history": self.history, "show_commit": self.show_commit,
-              "suse_patches_for": self.suse_patches_for}.get(name)
+              "suse_patches_for": self.suse_patches_for, "show_suse_patch": self.show_suse_patch}.get(name)
         if fn is None:
             return f"error: no tool {name}"
         try:
@@ -469,13 +489,26 @@ TOOLS = [
     _tool("show_commit", "An upstream commit's message and diff, and whether SUSE has it.",
           {"sha": {"type": "string"}}, ["sha"]),
     _tool("suse_patches_for", "SUSE patches in the series that touch a file, in series order, with their upstream "
-          "commit and subject. Explains why SUSE code differs from upstream.",
+          "commit and subject. Explains why SUSE code differs from upstream. Read one with show_suse_patch.",
           {"file": {"type": "string"}}, ["file"]),
-    _tool("propose_edits", "Finish: the edits that make the failed hunks' change on the suse tree, plus a one-line "
-          "note for the patch description. The edits are checked; you get the result back.",
+    _tool("show_suse_patch", "Read a SUSE patch from the series (its description and diff), e.g. one listed by "
+          "suse_patches_for. The patches are not files in the trees; this is how to see what SUSE changed. "
+          "Pass file= to get only that file's part of a big patch.",
+          {"name": {"type": "string", "description": "e.g. patches.suse/foo.patch or just foo.patch"},
+           "file": {"type": "string", "description": "optional: only this file's part"}}, ["name"]),
+    _tool("propose_edits", "Finish: the edits that make the failed hunks' change on the suse tree, the failed "
+          "hunks you leave out on purpose, and a one-line note for the patch description. Every failed hunk must "
+          "be covered by edits or listed in 'dropped'. The result is checked; you get it back.",
           {"edits": {"type": "array", "items": EDIT},
+           "dropped": {"type": "array", "description": "failed hunks left out, each with why",
+                       "items": {"type": "object", "properties": {
+                           "file": {"type": "string"}, "hunk": {"type": "integer", "description": "hunk number"},
+                           "reason": {"type": "string", "description": "e.g. 'aie2_get_sensors() doesn't exist "
+                                                                       "in this kernel'"}},
+                           "required": ["file", "hunk", "reason"]}},
            "note": {"type": "string", "description": "short, e.g. 'adapt to missing per-device lock; "
-                                                     "use dev_lock instead'"}}, ["edits", "note"]),
+                                                     "use dev_lock instead; drop the sensor hunks, no sensors "
+                                                     "support here'"}}, ["edits", "note"]),
     _tool("give_up", "Finish without edits when the fix can't sensibly be adapted (the code doesn't exist in "
           "this kernel, it needs prerequisites first, ...).",
           {"reason": {"type": "string"}}, ["reason"]),
@@ -490,7 +523,8 @@ same thing on the SUSE code.
 Work like a careful kernel engineer:
 - First understand what the fix does (its message and diff) and why the hunks \
 fail: compare the function in "suse" with "upstream_before". Use history() to \
-find upstream changes SUSE lacks, and suse_patches_for() to see SUSE's own changes.
+find upstream changes SUSE lacks, and suse_patches_for() / show_suse_patch() to \
+see SUSE's own changes (the patches aren't files in the trees).
 - Make the smallest change that has the same effect. Keep SUSE's code style \
 and existing names. Do not backport unrelated refactoring.
 - If the fix depends on code that doesn't exist in this kernel, or would need \
@@ -505,6 +539,9 @@ such additions small; if a whole missing feature would be needed, give_up and \
 name the commits.
 - Look things up instead of guessing; you have a limited number of lookups, \
 and repeating a lookup only gets a pointer to the earlier answer.
+- Every failed hunk must end up either in your edits or in 'dropped' with a \
+reason (for example: the function doesn't exist in this kernel). Mention \
+dropped hunks in the note. If nothing of the fix applies here, give_up.
 Finish with propose_edits (or give_up)."""
 
 
@@ -538,6 +575,133 @@ def brief(ws: Workspace, subject: str, message: str, prerequisites: list[Prerequ
 class Proposal:
     edits: list[dict]
     note: str
+    dropped: list[dict] = field(default_factory=list)  # [{file, hunk, reason}] failed hunks left out on purpose
+
+
+# Lines too common to show whether a hunk made it into the result.
+TRIVIAL_LINES = {"", "{", "}", "};", "break;", "return 0;", "return ret;", "else", "} else {", "default:",
+                 "return;", "goto out;", "out:", "#endif", "#else"}
+
+
+def hunk_header(hunk: str) -> str:
+    """The function context of a hunk's @@ line, e.g. "static int aie2_get_sensors(...)"."""
+    first = hunk.splitlines()[0] if hunk else ""
+    return first.split("@@", 2)[-1].strip() if first.count("@@") >= 2 else ""
+
+
+def _meaningful(lines: list[str]) -> set[str]:
+    return {line.strip() for line in lines if line.strip() not in TRIVIAL_LINES}
+
+
+def hunk_window(lines: list[str], hunk: str, margin: int = 3) -> tuple[int, int] | None:
+    """Where a hunk sits in a file (0-based line range, with a margin), found by its expected lines."""
+    expected = _meaningful(hunk_expected_lines(hunk))
+    hits = [i for i, line in enumerate(lines) if line.strip() in expected]
+    if not hits:
+        return None
+    return min(hits) - margin, max(hits) + margin
+
+
+def adapted_hunks(ws: Workspace, edits: list[dict]) -> set[tuple[str, int]]:
+    """Failed hunks some edit works on: an edit's text lies where the hunk belongs in the SUSE file.
+
+    The edit typically replaces exactly the lines SUSE has differently from upstream, so it is
+    matched by position (around the hunk's context lines), not by content.
+    """
+    out = set()
+    before = ws.work / "b0" if (ws.work / "b0").exists() else ws.b
+    for f in ws.files:
+        numbers = ws.failed.get(f.path, set())
+        path = before / f.path
+        if not numbers or not path.exists():
+            continue
+        text = path.read_text(errors="replace")
+        lines = text.splitlines()
+        spans = []
+        for e in edits:
+            old = str(e.get("old", ""))
+            if str(e.get("file", "")).strip().lstrip("/") == f.path and old and (at := text.find(old)) >= 0:
+                first = text.count("\n", 0, at)
+                spans.append((first, first + old.count("\n")))
+        for n in numbers:
+            if n > len(f.hunks):
+                continue
+            # A hunk inside a function the SUSE file doesn't have can't have been adapted, however
+            # similar its context lines look to code nearby.
+            function = CALL_RE.search(hunk_header(f.hunks[n - 1]))
+            if function and not re.search(rf"\b{re.escape(function.group(1))}\s*\(", text):
+                continue
+            if (window := hunk_window(lines, f.hunks[n - 1])) and \
+                    any(start <= window[1] and end >= window[0] for start, end in spans):
+                out.add((f.path, n))
+    return out
+
+
+def dropped_hunks(ws: Workspace, edits: list[dict] | None = None) -> list[tuple[str, int, str]]:
+    """Failed hunks whose change isn't in the result (work/b): [(file, number, function)].
+
+    A hunk counts as there when most of its meaningful added lines occur in the file, or,
+    for a hunk that only removes code, when its removed lines are gone, or when one of
+    ``edits`` works on its lines (adapted rather than applied as is).
+    """
+    adapted = adapted_hunks(ws, edits or [])
+    out = []
+    for f in ws.files:
+        numbers = ws.failed.get(f.path, set())
+        if not numbers:
+            continue
+        path = ws.b / f.path
+        lines = {line.strip() for line in path.read_text(errors="replace").splitlines()} if path.exists() else set()
+        for n in sorted(numbers):
+            if n > len(f.hunks):
+                continue
+            body = f.hunks[n - 1].splitlines()[1:]
+            added = [l[1:].strip() for l in body if l.startswith("+") and l[1:].strip() not in TRIVIAL_LINES]
+            removed = [l[1:].strip() for l in body if l.startswith("-") and l[1:].strip() not in TRIVIAL_LINES]
+            if added:
+                there = sum(line in lines for line in added) * 2 >= len(added)
+            else:
+                there = bool(removed) and not any(line in lines for line in removed)
+            if not there and (f.path, n) not in adapted:
+                out.append((f.path, n, hunk_header(f.hunks[n - 1])))
+    return out
+
+
+def normalize_dropped(value) -> list[dict]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value, strict=False)
+        except ValueError:
+            return []
+    if isinstance(value, dict):
+        value = [value]
+    return [d for d in value if isinstance(d, dict)] if isinstance(value, list) else []
+
+
+def unexplained_drops(ws: Workspace, dropped: list[dict],
+                      edits: list[dict] | None = None) -> tuple[list[tuple[str, int, str, str]], list[str]]:
+    """([(file, hunk, function, reason)] for dropped hunks, problems for drops without a reason)."""
+    reasons = {}
+    for d in dropped:
+        try:
+            reasons[(str(d.get("file", "")).strip().lstrip("/"), int(d.get("hunk")))] = str(d.get("reason", "")).strip()
+        except (TypeError, ValueError):
+            continue
+    explained, missing = [], []
+    for file, n, function in dropped_hunks(ws, edits):
+        reason = reasons.get((file, n), "")
+        where = f"{file} hunk #{n}" + (f" (@@ {function})" if function else "")
+        if reason:
+            explained.append((file, n, function, reason))
+        else:
+            missing.append(where)
+    if not missing:
+        return explained, []
+    return explained, [
+        "These failed hunks aren't in your result: " + "; ".join(missing) + ".",
+        "For each one, either add edits that make its change, or list it in 'dropped' as "
+        "{file, hunk, reason} when it can't apply to this kernel (e.g. the function doesn't exist here).",
+    ]
 
 
 def normalize_edits(edits) -> tuple[list[dict], str]:
@@ -569,6 +733,10 @@ def apply_edits(ws: Workspace, edits) -> list[str]:
         file, old, new = str(e.get("file", "")).strip().lstrip("/"), str(e.get("old", "")), str(e.get("new", ""))
         if not file or ".." in Path(file).parts or file.startswith((".pc/", ".git/")):
             problems.append(f"edit {i}: bad path {file!r}")
+            continue
+        if old == new:
+            problems.append(f"edit {i} changes nothing (old and new are the same). If the fix is already in "
+                            "the SUSE code, call give_up and say where.")
             continue
         text = new_text.get(file)
         if text is None:
@@ -737,13 +905,42 @@ class Session:
             raise RuntimeError(f"Ollama: {msg}")
         return resp.json()["message"]
 
+    def save(self) -> None:
+        if self.transcript:
+            self.transcript.write_text(json.dumps(self.messages, indent=1))
+
+    @staticmethod
+    def arguments(call: dict) -> dict:
+        args = call["function"].get("arguments") or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args, strict=False)
+            except ValueError:
+                args = {}
+        return args if isinstance(args, dict) else {}
+
+    async def lookup(self, name: str, args: dict) -> str:
+        """Run a read-only tool, or point to an identical earlier lookup (free)."""
+        shown = ", ".join(f"{k}={v}" for k, v in args.items())
+        if pointer := self.earlier(name, args):
+            self.log(f"    ↳ {name}({shown[:90]}) → repeat, pointed to the earlier result", "dim")
+            return pointer
+        self.lookups += 1
+        self.numbered += 1
+        result = f"[lookup #{self.numbered}]\n" + await self.tools.call(name, args)
+        self.remember(name, args, len(self.messages))
+        self.log(f"    ↳ {name}({shown[:90]}) → {len(result)} chars", "dim")
+        return result
+
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(base_url=self.cfg.url, timeout=self.cfg.backport_timeout, transport=self.transport)
+
     async def run(self, first_message: str, check) -> Proposal | str:
         """Talk until the model proposes edits that pass ``check`` (async, returns problems),
         gives up (returns its reason as str), or runs out of attempts."""
         self.messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": first_message}]
         attempts, nudges = 0, 0
-        async with httpx.AsyncClient(base_url=self.cfg.url, timeout=self.cfg.backport_timeout,
-                                     transport=self.transport) as client:
+        async with self.client() as client:
             await self.inspect_model(client)
             self.log(f"    {self.cfg.assistant_model}, context {self.num_ctx} tokens, "
                      f"{'thinking ' + self.cfg.backport_think if self.can_think else 'no thinking'}, "
@@ -756,8 +953,7 @@ class Session:
                 calls = msg.get("tool_calls") or []
                 self.messages.append({"role": "assistant", "content": msg.get("content", ""),
                                       **({"tool_calls": calls} if calls else {})})
-                if self.transcript:
-                    self.transcript.write_text(json.dumps(self.messages, indent=1))
+                self.save()
                 if not calls:
                     nudges += 1
                     if nudges > 2:
@@ -766,40 +962,71 @@ class Session:
                                                                      "propose_edits or give_up."})
                     continue
                 for call in calls:
-                    name = call["function"]["name"]
-                    args = call["function"].get("arguments") or {}
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args)
-                        except ValueError:
-                            args = {}
+                    name, args = call["function"]["name"], self.arguments(call)
                     if name == "give_up":
-                        return args.get("reason", "no reason given")
+                        # Close the call, so the conversation can go on with questions.
+                        self.messages.append({"role": "tool", "content": "Noted.", "tool_name": name})
+                        self.save()
+                        return str(args.get("reason", "no reason given"))
                     if name == "propose_edits":
                         attempts += 1
                         edits, _ = normalize_edits(args.get("edits"))
-                        proposal = Proposal(edits or args.get("edits") or [], str(args.get("note", "")))
-                        self.log(f"    attempt {attempts}: {len(proposal.edits)} edit(s)", "dim")
+                        proposal = Proposal(edits or args.get("edits") or [], str(args.get("note", "")),
+                                            normalize_dropped(args.get("dropped")))
+                        self.log(f"    attempt {attempts}: {len(proposal.edits)} edit(s), "
+                                 f"{len(proposal.dropped)} hunk(s) dropped", "dim")
                         problems = await check(proposal)
                         if not problems:
+                            self.messages.append({"role": "tool", "tool_name": name, "content":
+                                                  "Accepted: the adapted patch applies"
+                                                  + (" and compiles" if self.cfg.compile_check else "")
+                                                  + ". The engineer is reviewing it now."})
+                            self.save()
                             return proposal
                         result = "Rejected:\n" + "\n".join(problems)
                         self.log("      " + result.replace("\n", "\n      ")[:600], "yellow")
                         if attempts >= self.cfg.attempts:
+                            self.messages.append({"role": "tool", "content": result, "tool_name": name})
+                            self.save()
                             return f"no working edits after {attempts} attempts; last problems:\n" + "\n".join(problems)
                         self.lookups = 0  # a fresh budget for the next attempt
                         result += "\nFix this and call propose_edits again (or give_up)."
                     elif exhausted:
                         result = "No lookups left: call propose_edits or give_up now."
                     else:
-                        shown = ", ".join(f"{k}={v}" for k, v in args.items())
-                        if pointer := self.earlier(name, args):
-                            result = pointer  # free: doesn't count against the budget
-                            self.log(f"    ↳ {name}({shown[:90]}) → repeat, pointed to the earlier result", "dim")
-                        else:
-                            self.lookups += 1
-                            self.numbered += 1
-                            result = f"[lookup #{self.numbered}]\n" + await self.tools.call(name, args)
-                            self.remember(name, args, len(self.messages))
-                            self.log(f"    ↳ {name}({shown[:90]}) → {len(result)} chars", "dim")
+                        result = await self.lookup(name, args)
+                    self.messages.append({"role": "tool", "content": result, "tool_name": name})
+
+    async def ask(self, question: str, budget: int = 10) -> str:
+        """Answer the engineer's question about this backport, in the same conversation.
+
+        The model may look things up (read-only tools, up to ``budget``) but not edit.
+        """
+        self.messages.append({"role": "user", "content":
+                              f"Question from the engineer about this backport:\n{question}\n\n"
+                              "Answer it directly and concisely. Look things up with the tools if you need "
+                              "to; don't propose edits now."})
+        lookup_tools = [t for t in TOOLS if t["function"]["name"] not in FINAL_TOOLS]
+        used = 0
+        async with self.client() as client:
+            if not self.num_ctx:
+                await self.inspect_model(client)
+            while True:
+                self.trim()
+                msg = await self.chat(client, lookup_tools if used < budget else [])
+                calls = msg.get("tool_calls") or []
+                self.messages.append({"role": "assistant", "content": msg.get("content", ""),
+                                      **({"tool_calls": calls} if calls else {})})
+                self.save()
+                if not calls:
+                    return (msg.get("content") or "").strip() or "(no answer)"
+                for call in calls:
+                    name, args = call["function"]["name"], self.arguments(call)
+                    if name in FINAL_TOOLS:
+                        result = "Not now: just answer the question."
+                    elif used >= budget:
+                        result = "No more lookups for this question; answer with what you know."
+                    else:
+                        used += 1
+                        result = await self.lookup(name, args)
                     self.messages.append({"role": "tool", "content": result, "tool_name": name})
