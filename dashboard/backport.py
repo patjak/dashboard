@@ -23,7 +23,9 @@ import asyncio
 import getpass
 import os
 import re
+import shlex
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -547,10 +549,36 @@ class Backporter:
         for line in check.report:
             self.ui.log(f"    {line}", "green" if check.applies else "red" if "FAILED" in line else "")
 
+        helper = None
+        compile_errors: list[str] = []
         if check.applies:
             self.ui.log("  The patch applies without changes.", "green")
             choices = [("y", "backport"), ("v", "view"), ("b", "blacklist"), ("s", "skip"), ("a", "abort")]
             default = "y"
+            # Applying isn't building: the new code may use what this kernel doesn't have.
+            helper = await self.helper_for(name, sha, [])
+            if helper and helper["missing"]:
+                self.ui.log("  But it uses things the SUSE tree lacks; it likely needs the commits above first.",
+                            "yellow")
+                choices.insert(0, ("p", "backport prerequisites first"))
+                default = "p"
+            if self.cfg.compile:
+                from dashboard.backport_ai import split_patch
+
+                _, files = split_patch((self.worktree / "patches.suse" / name).read_text(errors="replace"))
+                ok, compile_errors = await self.compile_files([f.path for f in files])
+                if ok:
+                    self.ui.log("  It compiles.", "green")
+                else:
+                    self.ui.log("  It applies but doesn't compile:", "bold red")
+                    for line in compile_errors:
+                        self.ui.log(f"    {line}", "red")
+                    choices = [("y" if k == "y" else k, "commit anyway" if k == "y" else label)
+                               for k, label in choices]
+                    choices.insert(1 if helper and helper["missing"] else 0, ("k", "keep for fixing by hand"))
+                    if helper and self.ollama and self.ollama.assistant_model and not self.assume_yes:
+                        choices.insert(choices.index(("k", "keep for fixing by hand")), ("i", "AI adapt"))
+                    default = "p" if helper and helper["missing"] else "k"
         else:
             if not check.own_ok and (alt := await self.find_alt_commit(sha, subject)):
                 path, other = alt
@@ -565,7 +593,6 @@ class Backporter:
             choices = [("k", "keep for fixing by hand"), ("v", "view"), ("b", "blacklist"), ("s", "skip"),
                        ("a", "abort")]
             default = "k"
-            helper = None
             if not check.own_ok and not self.assume_yes:
                 helper = await self.helper_for(name, sha, check.report)
                 if helper and helper["missing"]:
@@ -576,14 +603,16 @@ class Backporter:
 
         while True:
             if self.assume_yes:
-                key = "y" if check.applies else "s"
+                key = "y" if check.applies and not compile_errors else "s"
             else:
                 key = await self.ui.ask(f"{sha[:12]} {subject}", choices, default)
             if key == "v":
                 await self.view(sha, name)
                 continue
             if key == "i":
-                outcome = await self.ai_adapt(helper, name, sha, subject)
+                previous = ("The upstream patch applies but doesn't compile:\n" + "\n".join(compile_errors)
+                            if compile_errors else "")
+                outcome = await self.ai_adapt(helper, name, sha, subject, previous=previous)
                 if outcome:
                     return outcome
                 continue  # discarded or gave up: back to the menu
@@ -631,7 +660,7 @@ class Backporter:
 
         patch = f"patches.suse/{name}"
         rapid = self.cfg.rapid and bool(shutil.which("rapidquilt"))
-        self.ui.log("  looking for missing prerequisites…", "dim")
+        self.ui.log("  looking for missing prerequisites…" if report else "  checking what it uses…", "dim")
         code, out, tree = await self.sequence(stop_before=patch, rapid=rapid, into=self.scratch / "before")
         if code != 0 or tree is None:
             self.ui.log("  (couldn't build the tree before this patch)", "yellow")
@@ -640,20 +669,21 @@ class Backporter:
         ws = await backport_ai.prepare_workspace(tree, self.scratch / "assistant", self.linux, sha,
                                                  self.kernel_version(), self.worktree, text, report)
         backported, blacklisted = await self.known_commits()
-        prerequisites = await backport_ai.find_prerequisites(ws, backported, blacklisted)
+        prerequisites = await backport_ai.find_prerequisites(ws, backported, blacklisted, log=self.ui.log)
         for p in prerequisites:
             # SUSE may have it under a sibling hash.
             if p.status == "missing" and (found := await self.backported_sibling(p.sha)):
                 p.status = f"backported as {found[0][:12]}"
         for p in prerequisites:
             style = "yellow" if p.status == "missing" else "dim"
-            self.ui.log(f"    prerequisite? {p.sha[:12]} [{p.status}] {p.subject}", style)
-        if not prerequisites:
+            self.ui.log(f"    prerequisite? {p.sha[:12]} [{p.status}] {p.subject}  ({p.because[:60]})", style)
+        if not prerequisites and report:
             self.ui.log("    no missing prerequisite found for the failed hunks", "dim")
         return {"ws": ws, "original": text, "prerequisites": prerequisites,
                 "missing": [p for p in prerequisites if p.status == "missing"]}
 
-    async def ai_adapt(self, helper: dict, name: str, sha: str, subject: str, hint: str = "") -> Outcome | None:
+    async def ai_adapt(self, helper: dict, name: str, sha: str, subject: str, hint: str = "",
+                       previous: str = "") -> Outcome | None:
         """Let the model adapt the failed hunks; None when the user discards or the model gives up."""
         from dashboard import backport_ai
 
@@ -693,7 +723,7 @@ class Backporter:
             self.ui.log(f"  asking {self.ollama.assistant_model} to adapt it (this can take a while)…", "bold")
             session = backport_ai.Session(self.ollama, tools, self.ui.log, self.transport,
                                           transcript=ws.work / "transcript.json")
-            first = backport_ai.brief(ws, subject, message, helper["prerequisites"], hint)
+            first = backport_ai.brief(ws, subject, message, helper["prerequisites"], hint, previous)
             try:
                 result = await session.run(first, check)
             except RuntimeError as exc:
@@ -736,8 +766,16 @@ class Backporter:
             return None
 
     async def compile_check(self, ws) -> tuple[bool, list[str]]:
-        """Build the patch's .c files in the fully sequenced tree; (ok, error lines)."""
-        objects = [f.path[:-2] + ".o" for f in ws.files if f.path.endswith(".c") and (ws.b / f.path).exists()]
+        """Build the adapted patch's .c files; (ok, error lines)."""
+        return await self.compile_files([f.path for f in ws.files if (ws.b / f.path).exists()])
+
+    async def compile_files(self, paths: list[str]) -> tuple[bool, list[str]]:
+        """Build the objects of ``paths`` (.c files) in the fully sequenced tree; (ok, error lines).
+
+        Uses the config sequence-patch copies into the tree (config/x86_64/default) and a
+        build directory kept between runs, so later builds only redo what changed.
+        """
+        objects = [p[:-2] + ".o" for p in paths if p.endswith(".c")]
         if not objects:
             return True, []
         trees = [t for t in self.scratch.glob("linux-*") if t.is_dir() and not t.name.endswith(".orig")]
@@ -748,17 +786,33 @@ class Backporter:
         # Kbuild wants a clean source tree when building with O=.
         if (tree / ".config").exists():
             shutil.move(tree / ".config", build / ".config")
-        self.ui.log(f"    compiling {', '.join(objects)} (the first build takes a few minutes)…", "dim")
+        self.ui.log(f"    compiling {', '.join(objects)}…", "dim")
         code, out = await run(tree, "make", f"O={build}", "olddefconfig", timeout=900)
-        if code == 0:
-            code, out = await run(tree, "make", f"O={build}", f"-j{os.cpu_count() or 4}", *objects, timeout=3600)
+        if code != 0:
+            # A broken build setup says nothing about the patch; don't hold it against it.
+            last = out.strip().splitlines()[-1] if out.strip() else f"exit {code}"
+            self.ui.log(f"    (couldn't run the compile check: make olddefconfig failed: {last})", "yellow")
+            return True, []
+        jobs = f"-j{os.cpu_count() or 4}"
+        code, out = await run(tree, "make", f"O={build}", jobs, *objects, timeout=3600)
+        if code != 0 and "No rule to make target" in out and len(objects) > 1:
+            # One object outside this config fails them all; build them one by one instead.
+            results = [await run(tree, "make", f"O={build}", jobs, o, timeout=3600) for o in objects]
+            built = [o for o, (c, text) in zip(objects, results) if "No rule to make target" not in text]
+            failed = [(c, text) for c, text in results if c != 0 and "No rule to make target" not in text]
+            if len(built) < len(objects):
+                skipped = sorted(set(objects) - set(built))
+                self.ui.log(f"    (not built in this configuration: {', '.join(skipped)})", "yellow")
+            code, out = (failed[0] if failed else (0, ""))
         if code == 0:
             return True, []
         if "No rule to make target" in out:
             self.ui.log("    (not built in this configuration; skipping the compile check)", "yellow")
             return True, []
-        errors = [line for line in out.splitlines() if "error:" in line or "warning:" in line or "Error " in line]
-        return False, (errors or out.splitlines()[-20:])[:40]
+        prefix = f"{tree}/"
+        errors = [line.replace(prefix, "") for line in out.splitlines()
+                  if "error:" in line or "warning:" in line]
+        return False, (errors or [line.replace(prefix, "") for line in out.splitlines()[-15:]])[:40]
 
     async def summary(self) -> list[str]:
         origin = f"origin/{self.branch}"
@@ -771,13 +825,28 @@ class Backporter:
         return lines
 
 
+def viewer_command(viewer: str) -> list[str] | None:
+    """The viewer as an argv, or None when it's unset or not installed."""
+    argv = shlex.split(viewer or "")
+    return argv if argv and shutil.which(argv[0]) else None
+
+
+def run_viewer(argv: list[str], text: str) -> bool:
+    """Pipe ``text`` into the viewer (it reads keys from the terminal, like `tig < patch`)."""
+    try:
+        return subprocess.run(argv, input=text.encode()).returncode == 0
+    except OSError:
+        return False
+
+
 class ConsoleUi:
     """Terminal prompts for `dashboard backport`."""
 
-    def __init__(self):
+    def __init__(self, viewer: str = "tig"):
         from rich.console import Console
 
         self.console = Console(highlight=False)
+        self.viewer = viewer_command(viewer)
 
     def log(self, text: str, style: str = "") -> None:
         self.console.print(text, style=style or None, markup=False)
@@ -797,4 +866,6 @@ class ConsoleUi:
     async def view(self, title: str, text: str) -> None:
         import pydoc
 
+        if self.viewer and await asyncio.to_thread(run_viewer, self.viewer, text):
+            return
         await asyncio.to_thread(pydoc.pager, text)

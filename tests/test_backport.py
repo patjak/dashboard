@@ -154,6 +154,10 @@ def world(tmp_path, request, monkeypatch):
     git(origin, "init", "-q", "-b", "SL-16.0")
     (origin / "vanilla" / "drivers").mkdir(parents=True)
     (origin / "vanilla" / "drivers" / "foo.c").write_text(FOO)
+    # A stand-in for Kbuild: an object "fails to compile" when its source contains BROKEN.
+    (origin / "vanilla" / "Makefile").write_text(
+        "olddefconfig:\n\t@true\n"
+        "%.o: %.c\n\t@if grep -q BROKEN $<; then echo \"$(CURDIR)/$<:3:5: error: broken code\"; exit 1; fi\n")
     # SUSE's bar.c is v6.12's, without P, so upstream B won't apply.
     (origin / "vanilla" / "drivers" / "bar.c").write_text(BAR.replace("bar line number 5\n", OLD5))
     (origin / "patches.suse").mkdir()
@@ -575,3 +579,89 @@ def test_missing_alt_database_is_mentioned_when_scans_are_off(world):
     world["cfg"].alt_scan = False
     _, ui, _ = run_backport(world, [world["a"]], ["y"])
     assert any("alt-lookup has no database yet" in line for line in ui.lines)
+
+
+def test_viewer(tmp_path):
+    out = tmp_path / "shown"
+    argv = backport.viewer_command(f"tee {out}")
+    assert argv[0] == "tee" and backport.run_viewer(argv, "diff --git a/x b/x\n")
+    assert out.read_text() == "diff --git a/x b/x\n"
+    assert backport.viewer_command("") is None
+    assert backport.viewer_command("no-such-viewer-here") is None
+    ui = backport.ConsoleUi(f"tee {out}")
+    asyncio.run(ui.view("t", "second"))
+    assert out.read_text() == "second"
+
+
+def test_added_identifiers():
+    patch = (
+        "diff --git a/d/x.c b/d/x.c\n--- a/d/x.c\n+++ b/d/x.c\n@@ -1,3 +1,8 @@ int f(void)\n"
+        " \tint ret = old_call(dev);\n"
+        "+#define MY_LIMIT 4\n"
+        "+static int local_helper(struct thing *t)\n"
+        "+{\n"
+        "+\tif (dev->new_field > MY_LIMIT)\n"
+        "+\t\treturn -EINVAL;  // NEW_IN_COMMENT\n"
+        "+\tpr_err(\"NOT_A_NAME %d\", new_api(t, NEW_FLAG));\n"
+        "+\treturn local_helper(t) + sizeof(struct other_type);\n"
+    )
+    _, files = backport_ai.split_patch(patch)
+    assert backport_ai.added_identifiers(files) == {"new_field", "new_api", "NEW_FLAG", "thing", "other_type"}
+
+
+def test_applies_but_uses_what_suse_lacks(world):
+    linux = Path(world["cfg"].linux_git)
+    git(linux, "checkout", "-q", "master")
+    # Q adds a helper; F, a fix that applies cleanly to SUSE's foo.c, calls it.
+    commit_file(linux, "drivers/helper.c", "int new_helper(void)\n{\n\treturn 1;\n}\n", "helper: add new_helper")
+    q = git(linux, "rev-parse", "HEAD")
+    current = (linux / "drivers" / "foo.c").read_text()
+    f = commit_file(linux, "drivers/foo.c", current.replace("line 15\n", "line 15\n\tnew_helper();\n"),
+                    "foo: call new_helper after line 15")
+    git(linux, "tag", "v7.1-rc3")
+    _, ui, outcomes = run_backport(world, [f], ["s"])
+    assert any("applies without changes" in line for line in ui.lines)
+    assert any("uses what SUSE doesn't have: new_helper" in line for line in ui.lines)
+    assert any(q[:12] in line and "[missing]" in line and "uses new_helper" in line for line in ui.lines)
+    assert ui.questions[0][1][0] == "p"  # prerequisites first is offered, and the default
+
+
+
+def test_compile_check_on_a_clean_apply(world):
+    linux = Path(world["cfg"].linux_git)
+    git(linux, "checkout", "-q", "master")
+    current = (linux / "drivers" / "foo.c").read_text()
+    f = commit_file(linux, "drivers/foo.c", current.replace("line 15\n", "line 15\nBROKEN\n"),
+                    "foo: add something that doesn't build")
+    git(linux, "tag", "v7.1-rc4")
+    _, ui, outcomes = run_backport(world, [f], ["s"])
+    assert any("applies without changes" in line for line in ui.lines)
+    assert any("doesn't compile" in line for line in ui.lines)
+    # Errors are shown relative to the tree.
+    assert any(line.strip() == "drivers/foo.c:3:5: error: broken code" for line in ui.lines)
+    assert ui.questions[0][1][0] == "k" and "y" in ui.questions[0][1]  # keep first; commit anyway still there
+    assert outcomes[0].result == "skipped"
+
+    # A patch that builds says so.
+    _, ui, outcomes = run_backport(world, [world["a"]], ["y"])
+    assert any(line.strip() == "It compiles." for line in ui.lines) and outcomes[0].result == "committed"
+
+
+def test_compile_errors_go_to_the_assistant(world):
+    linux = Path(world["cfg"].linux_git)
+    git(linux, "checkout", "-q", "master")
+    current = (linux / "drivers" / "foo.c").read_text()
+    f = commit_file(linux, "drivers/foo.c", current.replace("line 15\n", "line 15\nBROKEN\n"),
+                    "foo: add something that doesn't build")
+    git(linux, "tag", "v7.1-rc5")
+    porter, ui, fake = ai_porter(world, [FakeOllama.call("give_up", reason="needs a new API")], ["i", "s"])
+    asyncio.run(porter.backport([f]))
+    assert ui.questions[0][1][:2] == ["i", "k"]
+    brief = fake.requests[0]["messages"][1]["content"]
+    assert "applies but doesn't compile" in brief and "error: broken code" in brief
+
+
+def test_unbuildable_objects_are_skipped(world):
+    porter, ui, _ = run_backport(world, [world["a"]], ["y"])
+    ok, errors = asyncio.run(porter.compile_files(["drivers/none.c", "drivers/foo.c"]))
+    assert ok and errors == []

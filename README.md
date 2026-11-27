@@ -143,6 +143,12 @@ dashboard backport -b SL-16.0 --refs "CVE-… bsc#…" 960c4a8069bf [more hashes
      naming the failing patch with per-hunk hints. Without rapidquilt (or with
      `rapid = false`) it falls back to `--fast`: sequence up to the patch,
      dry-run it with patch(1), then sequence the whole series.
+  4. When it applies, the `.c` files it touches are compiled in that tree
+     (`make O=<scratch>/build olddefconfig` with the `config/x86_64/default`
+     that sequence-patch copies in, then the objects). It takes seconds. If
+     it fails, the compiler errors are shown and "keep for fixing by hand"
+     becomes the default; "AI adapt" gets the errors as its task. Objects
+     this config doesn't build are skipped. Turn it off with `compile = false`.
 - Then you choose:
   - **backport**: commit with `scripts/log`.
   - **blacklist**: commit a `blacklist.conf` entry with a reason.
@@ -151,16 +157,26 @@ dashboard backport -b SL-16.0 --refs "CVE-… bsc#…" 960c4a8069bf [more hashes
   - **keep**: leave the patch in the worktree to fix by hand, and stop.
   - **skip** or **abort**.
 - `--yes` commits what applies and skips the rest.
+- **view** pipes the patch into `viewer` (default `tig`, like `tig < patch`,
+  for syntax highlighting). The TUI suspends while it runs. With no viewer
+  installed, a built-in one is used.
 
 ### When a patch doesn't apply
 
 The failure menu has two extra helpers:
 
-- **(p) backport prerequisites first.** For every failed hunk, the helper
-  looks up which upstream commits since the base kernel added the lines the
-  hunk expects but the SUSE tree lacks (`git log -S` in the Linux clone, no AI).
-  Missing ones are listed. This choice queues them, oldest first, before the
-  failing commit.
+- **(p) backport prerequisites first.** No AI involved. The helper looks for
+  upstream commits since the base kernel that the patch needs. Missing ones are
+  listed, each with its reason. This choice queues them, oldest first, before
+  the failing commit. Two kinds of evidence count:
+  - lines a failed hunk expects that the SUSE tree lacks (`git log -S` on
+    those lines);
+  - identifiers the added lines use (called functions, struct members,
+    macros and enum constants, struct/union/enum names) that occur nowhere in
+    the SUSE tree, traced to the commits that added them.
+
+  The identifier check also runs when a patch applies cleanly, because a patch
+  can apply and still not build. Then (p) becomes the default.
 - **(i) AI adapt.** A model on Ollama (`[ollama] backport_model`, default
   `model`) adapts the failed hunks.
   - **No whole files.** Instead of being sent whole files, it uses read-only

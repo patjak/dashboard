@@ -78,6 +78,10 @@ SECTIONS = (
         Setting("rapid", "Use rapidquilt", "sequence-patch --rapid: one fast run with per-hunk hints. Off, or "
                 "without rapidquilt: --fast plus a patch(1) dry-run."),
         Setting("signature", "Acked-by", "Empty: the repo's git user.name <user.email>"),
+        Setting("compile", "Compile backports", "Build the objects of the files a patch touches, with "
+                "config/x86_64/default, before offering to commit it"),
+        Setting("viewer", "Patch viewer", "Command the patch text is piped into, e.g. tig (syntax highlighting) "
+                "or less -R. Empty: the built-in viewer."),
         Setting("alt_scan", "Let alt-lookup scan", "scripts/alt-commits/alt-lookup finds cherry-picks and "
                 "duplicates. On: it builds/refreshes its database when needed (~30 s). Off: --no-scan."),
     ), help="CVEs come from the open Bugzilla bugs assigned to you. The backport helper never pushes."),

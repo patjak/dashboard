@@ -68,6 +68,8 @@ branch_suffix = "-cves"  # commits go to the local branch <branch><suffix>
 scratch_dir = "/dev/shm/{user}"   # expanded kernel trees for apply checks; {user} = user above
 rapid = true             # sequence-patch --rapid (rapidquilt); --fast with patch(1) otherwise
 # signature = ""        # Acked-by line; defaults to the repo's git user.name <user.email>
+compile = true           # build the touched .c files of each backport (seconds after the first)
+viewer = "tig"           # how patches are shown (piped in, like `tig < patch`); empty: built-in
 alt_scan = true          # let alt-lookup build/refresh its database (weekly; a full scan is ~30 s)
 
 [ollama]
@@ -148,6 +150,8 @@ class KernelConfig:
     scratch_dir: str = "/dev/shm/{user}"  # expanded trees for apply checks; {user}: the user above
     rapid: bool = True  # sequence-patch --rapid when rapidquilt is installed
     signature: str = ""  # Acked-by; default "git user.name <user.email>" of the repo
+    compile: bool = True  # build the touched objects of every backport that applies
+    viewer: str = "tig"  # shows patches (text on stdin); empty: the built-in viewer
     alt_scan: bool = True  # let scripts/alt-commits/alt-lookup build/update its database (a full scan is ~30 s)
 
     @property

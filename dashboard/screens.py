@@ -611,8 +611,9 @@ class BackportDialog(ModalScreen[dict | None]):
 class ScreenUi:
     """The Ui protocol of dashboard.backport: the log goes to the screen, questions are dialogs."""
 
-    def __init__(self, screen: Screen):
+    def __init__(self, screen: Screen, viewer: str = ""):
         self.screen = screen
+        self.viewer = backport.viewer_command(viewer)
 
     def log(self, text: str, style: str = "") -> None:
         self.screen.query_one(RichLog).write(Text(text, style=style))
@@ -624,6 +625,15 @@ class ScreenUi:
         return await self.screen.app.push_screen_wait(TextScreen(question))
 
     async def view(self, title: str, text: str) -> None:
+        if self.viewer:
+            # Hand the terminal to the viewer (tig gives syntax highlighting), then come back.
+            try:
+                with self.screen.app.suspend():
+                    shown = backport.run_viewer(self.viewer, text)
+            except Exception:  # e.g. SuspendNotSupported when there is no real terminal
+                shown = False
+            if shown:
+                return
         await self.screen.app.push_screen_wait(ViewScreen(title, text))
 
 
@@ -656,7 +666,7 @@ class BackportScreen(Screen):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.ui = ScreenUi(self)
+        self.ui = ScreenUi(self, self.config.kernel.viewer)
         self.run_backport()
 
     @work(exclusive=True)

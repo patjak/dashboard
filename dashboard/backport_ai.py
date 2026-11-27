@@ -129,14 +129,105 @@ class Prerequisite:
     sha: str
     subject: str
     status: str  # missing, backported, blacklisted
-    because: str  # a line the failing hunk expects
+    because: str  # "expects: <line>" or "uses <identifier>"
+
+
+# C keywords and kernel basics that are everywhere; never worth looking up.
+COMMON_WORDS = set("""
+auto break case char const continue default do double else enum extern float for goto if inline int long
+register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while
+bool true false NULL u8 u16 u32 u64 s8 s16 s32 s64 __u8 __u16 __u32 __u64 __le16 __le32 __le64 __be16
+__be32 __be64 size_t ssize_t loff_t typeof __user __iomem __rcu __init __exit __maybe_unused likely unlikely
+EINVAL ENOMEM EFAULT ENODEV ENOENT EBUSY EIO EAGAIN EPERM EOPNOTSUPP ETIMEDOUT ENOSPC ERANGE ENXIO EEXIST
+GFP_KERNEL GFP_ATOMIC IS_ERR PTR_ERR ERR_PTR WARN_ON BUG_ON min max min_t max_t kfree kzalloc kmalloc
+memcpy memset strcmp strlen sprintf snprintf pr_err pr_warn pr_info pr_debug dev_err dev_warn dev_info
+dev_dbg BIT GENMASK ARRAY_SIZE container_of list_for_each_entry mutex_lock mutex_unlock spin_lock
+spin_unlock READ_ONCE WRITE_ONCE""".split())
+
+CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+MEMBER_RE = re.compile(r"(?:->|\.)([A-Za-z_]\w*)\b")
+CAPS_RE = re.compile(r"\b([A-Z][A-Z0-9_]{2,})\b")
+TAG_RE = re.compile(r"\b(?:struct|union|enum)\s+([A-Za-z_]\w*)")
+DEFINES_RE = re.compile(r"^(?:#define\s+(\w+)|(?:struct|union|enum)\s+(\w+)\s*\{|[A-Za-z_][^=;(]*?\b(\w+)\s*\()")
+
+
+def added_identifiers(files: list[FilePatch]) -> set[str]:
+    """Things the patch's added lines use from elsewhere: called functions, struct members,
+    macros/enum constants and struct/union/enum names, minus what the patch defines itself.
+
+    Names that also occur in the patch's context lines are kept on purpose: for a failing
+    patch, those lines are exactly what the SUSE tree may lack. The tree search decides.
+    """
+    used, defined = set(), set()
+    for f in files:
+        for hunk in f.hunks:
+            for line in hunk.splitlines()[1:]:
+                kind, code = line[:1], line[1:]
+                code = re.sub(r'"(?:[^"\\]|\\.)*"', '""', code.split("//")[0])  # no strings or comments
+                if code.lstrip().startswith(("*", "/*")):
+                    continue
+                if kind == "+":
+                    for regex in (CALL_RE, MEMBER_RE, CAPS_RE, TAG_RE):
+                        used.update(regex.findall(code))
+                    if m := DEFINES_RE.match(code):
+                        defined.update(g for g in m.groups() if g)
+                    # enum constants and macro values the patch adds itself
+                    if m := re.match(r"\s*([A-Z][A-Z0-9_]{2,})\s*(?:=|,|$)", code):
+                        defined.add(m.group(1))
+    return {name for name in used - defined - COMMON_WORDS if not name.startswith("__builtin")}
+
+
+async def missing_identifiers(ws: Workspace, names: set[str]) -> list[str]:
+    """Of ``names``, those that occur nowhere in the SUSE tree (as it is before the patch)."""
+    if not names:
+        return []
+    remaining = set(names)
+    near = sorted({str(Path(f.path).parent) for f in ws.files} | {"include"})
+    for paths in (near, ["."]):
+        if not remaining:
+            break
+        pattern = "|".join(sorted(remaining))
+        code, out = await run(ws.base, "git", "grep", "--no-index", "-h", "-o", "-w", "-I", "-E", pattern,
+                              "--", *paths, timeout=300)
+        remaining -= set(out.split()) if code == 0 else set()
+    return sorted(remaining)
+
+
+async def commits_adding(ws: Workspace, name: str, limit: int = 3) -> list[str]:
+    """Upstream commits since the base kernel that added ``name`` (where upstream has it at the fix's parent)."""
+    near = sorted({str(Path(f.path).parent) for f in ws.files} | {"include"})
+    code, out = await run(ws.linux, "git", "grep", "-l", "-w", name, f"{ws.fix}^", "--", *near, timeout=120)
+    files = [line.split(":", 1)[1] for line in out.splitlines()] if code == 0 else []
+    if not files:
+        return []
+    code, out = await run(ws.linux, "git", "log", "--format=%H", f"-S{name}", f"v{ws.base_version}..{ws.fix}^",
+                          "--", *files[:20], timeout=300)
+    found = []
+    for sha in out.split() if code == 0 else []:
+        _, diff = await run(ws.linux, "git", "show", "--format=", sha, "--", *files[:20])
+        if any(d.startswith("+") and re.search(rf"\b{re.escape(name)}\b", d) for d in diff.splitlines()):
+            found.append(sha)
+    return found[-limit:]  # git log is newest first; keep the earliest additions
 
 
 async def find_prerequisites(ws: Workspace, backported: set[str], blacklisted: set[str],
-                             per_hunk: int = 6) -> list[Prerequisite]:
-    """Upstream commits between the base kernel and the fix that added lines a failed hunk expects."""
+                             per_hunk: int = 6, max_identifiers: int = 15,
+                             log=None) -> list[Prerequisite]:
+    """Upstream commits between the base kernel and the fix that the patch likely needs.
+
+    Two kinds of evidence: lines a failed hunk expects that SUSE lacks, and identifiers the
+    added lines use (functions, members, macros, types) that don't exist in the SUSE tree.
+    """
     found: dict[str, Prerequisite] = {}
     rev_range = f"v{ws.base_version}..{ws.fix}^"
+
+    async def add(sha: str, because: str) -> None:
+        if sha in found:
+            return
+        subject = (await run(ws.linux, "git", "log", "-1", "--format=%s", sha))[1].strip()
+        status = "backported" if sha in backported else "blacklisted" if sha in blacklisted else "missing"
+        found[sha] = Prerequisite(sha, subject, status, because)
+
     for f in ws.files:
         numbers = ws.failed.get(f.path, set())
         if not numbers:
@@ -157,9 +248,17 @@ async def find_prerequisites(ws: Workspace, backported: set[str], blacklisted: s
                     _, diff = await run(ws.linux, "git", "show", "--format=", sha, "--", f.path)
                     if not any(d.startswith("+") and d[1:].strip() == line.strip() for d in diff.splitlines()):
                         continue  # it removed or moved the line, not added it
-                    subject = (await run(ws.linux, "git", "log", "-1", "--format=%s", sha))[1].strip()
-                    status = "backported" if sha in backported else "blacklisted" if sha in blacklisted else "missing"
-                    found[sha] = Prerequisite(sha, subject, status, line.strip())
+                    await add(sha, f"expects: {line.strip()}")
+
+    names = added_identifiers(ws.files)
+    missing_names = await missing_identifiers(ws, names)
+    if missing_names and log:
+        log(f"    uses what SUSE doesn't have: {', '.join(missing_names[:max_identifiers])}"
+            + (" …" if len(missing_names) > max_identifiers else ""), "yellow")
+    for name in missing_names[:max_identifiers]:
+        for sha in await commits_adding(ws, name):
+            await add(sha, f"uses {name}")
+
     if not found:
         return []
     # Oldest first: the order to backport them in.
