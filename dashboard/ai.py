@@ -1,0 +1,121 @@
+"""Let a model on an Ollama server write the per-item text of the weekly report.
+
+The layout (header, [RED]/[YELLOW]/[GREEN] sections, "- [Bug 123] title"
+lines, wrapping) and the ratings stay in code. The model is asked for one
+item at a time and only writes that item's description, from the facts
+collected for it, so a small local model can't break the format.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+
+import httpx
+
+from dashboard.config import OllamaConfig
+from dashboard.sources import SourceError
+
+SYSTEM_PROMPT = """\
+You write the description of one item in an engineer's weekly work report \
+for the SUSE Labs mailing list. Each item is printed as a heading line \
+("- [Bug 1281143] <title>") followed by your description, so do not repeat \
+the item id or title.
+
+Write 1-3 short, factual sentences in past tense without a subject \
+(no "I"), like: "Backported to fixes/linux-6.4 and SL-16.0." or \
+"Updated to 2.42.6 and submitted to openSUSE:Factory, where it was accepted."
+
+Rules:
+- Use only the facts given. Do not invent versions, branches, causes, fixes \
+or outcomes. Something debugged or investigated is not "fixed" or \
+"resolved" unless the facts say so.
+- Prefer the engineer's own notes; they say what the work actually was. \
+Activity lines are supporting evidence.
+- Summarize instead of listing every event. Leave out request numbers \
+unless they matter.
+- Plain text only: no markdown, bullets or line breaks.
+
+Glossary: "Bug" and bsc# are SUSE Bugzilla bugs. "SR#" is an Open Build \
+Service submit request; "submit to <project>" sends a package change \
+there, and openSUSE:Factory is the Tumbleweed distribution. "Committed" \
+is a package change in the Open Build Service. "needinfo" is a request \
+for information on a bug."""
+
+class OllamaUnavailable(SourceError):
+    """The server or model can't be used at all; no point trying further items."""
+
+
+SCHEMA = {
+    "type": "object",
+    "properties": {"summary": {"type": "string"}},
+    "required": ["summary"],
+}
+
+
+def item_prompt(ref: str, title: str, rating: str, activity: list[str], notes: list[str],
+                context: list[str]) -> str:
+    parts = [f"Item: {f'[{ref}] ' if ref else ''}{title}".rstrip(), f"Report status: {rating}"]
+    if notes:
+        parts.append("My notes on the work this period:\n" + "\n".join(f"- {n}" for n in notes))
+    if activity:
+        parts.append("Recorded activity this period:\n" + "\n".join(f"- {a}" for a in activity))
+    if context:
+        parts.append("Background:\n" + "\n".join(f"- {c}" for c in context))
+    return "\n\n".join(parts)
+
+
+async def summarize(client: httpx.AsyncClient, cfg: OllamaConfig, prompt: str) -> str:
+    body = {
+        "model": cfg.model,
+        "stream": False,
+        # Thinking models (qwen3, gpt-oss, ...) would otherwise spend minutes reasoning.
+        "think": False,
+        "format": SCHEMA,
+        "options": {"temperature": cfg.temperature},
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
+    }
+    try:
+        resp = await client.post("/api/chat", json=body)
+    except httpx.TransportError as exc:
+        raise OllamaUnavailable(f"Ollama: cannot reach {cfg.url}: {exc}") from exc
+    if resp.is_error:
+        try:
+            msg = resp.json().get("error", resp.status_code)
+        except ValueError:
+            msg = resp.status_code
+        # 404 means the model isn't pulled on the server.
+        raise (OllamaUnavailable if resp.status_code == 404 else SourceError)(f"Ollama: {msg}")
+    try:
+        summary = json.loads(resp.json()["message"]["content"])["summary"]
+    except (KeyError, ValueError, TypeError) as exc:
+        raise SourceError(f"Ollama: unexpected answer from {cfg.model}") from exc
+    return " ".join(summary.split())
+
+
+async def write_descriptions(
+    cfg: OllamaConfig,
+    items: list[tuple[str, str]],
+    progress: Callable[[int, int], None] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,  # for tests
+) -> tuple[dict[int, str], list[str]]:
+    """Ask for a description per prompt. ``items`` is [(label, prompt)].
+
+    Returns ({index: description}, errors). Items that fail keep their
+    generated activity lines in the report; if the server can't be reached
+    at all, the remaining items are skipped.
+    """
+    results: dict[int, str] = {}
+    errors: list[str] = []
+    async with httpx.AsyncClient(base_url=cfg.url, timeout=cfg.timeout, transport=transport) as client:
+        for i, (label, prompt) in enumerate(items):
+            if progress:
+                progress(i, len(items))
+            try:
+                results[i] = await summarize(client, cfg, prompt)
+            except OllamaUnavailable as exc:
+                errors.append(str(exc))
+                break
+            except SourceError as exc:
+                errors.append(f"{label}: {exc}")
+    return results, errors

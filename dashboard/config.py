@@ -1,0 +1,187 @@
+"""Configuration loading.
+
+The config file lives at ``$XDG_CONFIG_HOME/dashboard/config.toml``. Missing
+values fall back to existing tool configs where possible: the Bugzilla API key
+from ``~/.bugzillarc`` (python-bugzilla format) and the OBS user from osc's
+``oscrc``. Secrets may also come from the environment (``BUGZILLA_API_KEY``,
+``JIRA_TOKEN``).
+"""
+
+from __future__ import annotations
+
+import configparser
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+def _xdg(var: str, default: str) -> Path:
+    return Path(os.environ.get(var) or Path.home() / default)
+
+
+CONFIG_PATH = _xdg("XDG_CONFIG_HOME", ".config") / "dashboard" / "config.toml"
+DATA_DIR = _xdg("XDG_DATA_HOME", ".local/share") / "dashboard"
+
+SAMPLE_CONFIG = """\
+# Dashboard configuration. Remove a section's credentials to disable it.
+
+[bugzilla]
+# REST endpoint. SUSE's API host accepts API keys; bugzilla.suse.com itself is behind SSO.
+url = "https://apibugzilla.suse.com"
+web_url = "https://bugzilla.suse.com"
+email = ""
+# api_key = ""          # defaults to the key in ~/.bugzillarc or $BUGZILLA_API_KEY
+include_needinfo = true  # also show bugs with a needinfo request for me
+
+[jira]
+url = "https://jira.suse.com"
+# Personal access token: Jira > Profile > Personal Access Tokens. Or set $JIRA_TOKEN.
+token = ""
+jql = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
+
+[obs]
+apiurl = "https://api.opensuse.org"
+web_url = "https://build.opensuse.org"
+# user = ""             # defaults to the user in oscrc
+# Projects whose packages should all be included (in addition to packages
+# where you are listed as maintainer directly).
+projects = []
+check_builds = true
+
+[ollama]
+# Let a local model write the item descriptions of the weekly report
+# (ctrl+g in the report screen, or `dashboard report --ai`).
+url = "http://localhost:11434"
+model = ""               # e.g. "qwen3.8:27b"; empty disables AI writing
+temperature = 0.2
+timeout = 300            # seconds per item
+
+[report]
+# Weekly report (SUSE Labs format).
+name = ""                # e.g. your login, used in the header
+# Placeholders: {name} {weeks} ("week 48" or "weeks 46-48") {week} {year} {start} {end}
+header = "work report - {name} - {weeks}"
+# Where report .txt files are saved.
+# dir = "~/.local/share/dashboard/reports"
+width = 74               # wrap lines for plain-text email
+"""
+
+
+@dataclass
+class BugzillaConfig:
+    url: str = "https://apibugzilla.suse.com"
+    web_url: str = "https://bugzilla.suse.com"
+    email: str = ""
+    api_key: str = ""
+    include_needinfo: bool = True
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.email and self.api_key)
+
+
+@dataclass
+class JiraConfig:
+    url: str = "https://jira.suse.com"
+    token: str = ""
+    jql: str = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.token)
+
+
+@dataclass
+class ObsConfig:
+    apiurl: str = "https://api.opensuse.org"
+    web_url: str = "https://build.opensuse.org"
+    user: str = ""
+    projects: list[str] = field(default_factory=list)
+    check_builds: bool = True
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.user)
+
+
+@dataclass
+class OllamaConfig:
+    url: str = "http://localhost:11434"
+    model: str = ""
+    temperature: float = 0.2
+    timeout: float = 300
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.model)
+
+
+@dataclass
+class ReportConfig:
+    name: str = ""
+    header: str = "work report - {name} - {weeks}"
+    dir: str = str(DATA_DIR / "reports")
+    width: int = 74
+
+    @property
+    def path(self) -> Path:
+        return Path(self.dir).expanduser()
+
+
+@dataclass
+class Config:
+    bugzilla: BugzillaConfig
+    jira: JiraConfig
+    obs: ObsConfig
+    report: ReportConfig = field(default_factory=ReportConfig)
+    ollama: OllamaConfig = field(default_factory=OllamaConfig)
+    path: Path = CONFIG_PATH
+
+
+def _bugzillarc_key(url: str) -> str:
+    """Look up an API key for ``url`` in python-bugzilla's rc files."""
+    host = urlparse(url).hostname or ""
+    parser = configparser.ConfigParser()
+    parser.read([Path.home() / ".bugzillarc", Path.home() / ".config/python-bugzilla/bugzillarc"])
+    for section in parser.sections():
+        if section in (host, url) or urlparse(section).hostname == host:
+            return parser[section].get("api_key", "")
+    return ""
+
+
+def _oscrc_user(apiurl: str) -> str:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read([Path.home() / ".config/osc/oscrc", Path.home() / ".oscrc"])
+    for section in (apiurl, apiurl.rstrip("/") + "/"):
+        if parser.has_section(section):
+            return parser[section].get("user", "")
+    return ""
+
+
+def _section(data: dict, cls, name: str):
+    known = {k: v for k, v in data.get(name, {}).items() if k in cls.__dataclass_fields__}
+    return cls(**known)
+
+
+def load_config(path: Path = CONFIG_PATH) -> Config:
+    """Load the config, writing a commented sample on first run."""
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(SAMPLE_CONFIG)
+    data = tomllib.loads(path.read_text())
+
+    bz = _section(data, BugzillaConfig, "bugzilla")
+    bz.api_key = bz.api_key or os.environ.get("BUGZILLA_API_KEY", "") or _bugzillarc_key(bz.url)
+
+    jira = _section(data, JiraConfig, "jira")
+    jira.token = jira.token or os.environ.get("JIRA_TOKEN", "")
+
+    obs = _section(data, ObsConfig, "obs")
+    obs.user = obs.user or _oscrc_user(obs.apiurl)
+
+    report = _section(data, ReportConfig, "report")
+    ollama = _section(data, OllamaConfig, "ollama")
+
+    return Config(bugzilla=bz, jira=jira, obs=obs, report=report, ollama=ollama, path=path)

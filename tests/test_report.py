@@ -1,0 +1,220 @@
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, timezone
+
+import pytest
+
+from dashboard import report
+from dashboard.models import Activity, JournalEntry
+from dashboard.sources import bugzilla, jira, obs
+from dashboard.store import Store
+
+START = datetime(2026, 11, 23, tzinfo=timezone.utc)
+END = datetime(2026, 11, 30, tzinfo=timezone.utc)
+WEEK_48 = report.parse_period("2026-W48")
+EMAIL = "me@example.com"
+
+
+def test_parse_period():
+    today = date(2026, 11, 30)  # a Monday in week 49: report day
+
+    def parsed(spec):
+        p = report.parse_period(spec, today)
+        return p.start.date(), p.weeks, p.label, p.week_numbers
+
+    assert parsed(None) == (date(2026, 11, 23), 1, "2026-W48", "48")
+    assert parsed("last") == parsed(None)
+    assert parsed("this") == (date(2026, 11, 30), 1, "2026-W49", "49")
+    assert parsed("3") == (date(2026, 11, 9), 3, "2026-W46-W48", "46-48")
+    assert parsed("2026-w46..2026-W48") == parsed("3")
+    assert parsed("2025-W52..2026-W01") == (date(2025, 12, 22), 2, "2025-W52-2026-W01", "52-1")
+    assert report.parse_period("3", today).end.date() == date(2026, 11, 30)
+    for bad in ("yesterday", "0", "2026-W48..2026-W46"):
+        with pytest.raises(ValueError):
+            report.parse_period(bad, today)
+
+
+def test_merge_texts():
+    assert report.merge_texts(["Commented", "Status: NEW -> IN_PROGRESS", "Commented",
+                               "SR#1 submit to X: submitted", "SR#1 submit to X: accepted"]) == [
+        "Commented (2x)",
+        "Status: NEW -> IN_PROGRESS",
+        "SR#1 submit to X: submitted, accepted",
+    ]
+
+
+def test_build_and_render():
+    activities = [
+        Activity("bugzilla:1", "Bug 1", "Display blinks", "2026-11-24T10:00:00Z", "Commented"),
+        Activity("bugzilla:1", "Bug 1", "Display blinks", "2026-11-25T10:00:00Z", "Commented"),
+        Activity("obs:prj/pkg", "Package prj/pkg", "", "2026-11-23T09:00:00Z", "Committed: Update to 1.0"),
+        Activity("bugzilla:2", "Bug 2", "Needs info", "2026-11-26T09:00:00Z", "Commented"),
+    ]
+    journal = [
+        JournalEntry(1, "2026-11-25T12:00:00+00:00", "Bisected to a commit in drm-tip", "RED",
+                     "bugzilla:1", "Bug 1", "Display blinks"),
+        JournalEntry(2, "2026-11-26T12:00:00+00:00", "Hackweek planning", "GREEN"),
+    ]
+    entries = report.build_entries(activities, journal, attention={"bugzilla:2"})
+    assert [(e.key, e.rating) for e in entries] == [
+        ("bugzilla:1", "RED"),
+        ("bugzilla:2", "YELLOW"),
+        ("obs:prj/pkg", "GREEN"),
+        ("journal:2", "GREEN"),
+    ]
+    text = report.render(entries, WEEK_48, name="me", width=40)
+    assert text == """\
+work report - me - week 48
+
+[RED]
+
+- [Bug 1] Display blinks
+  Commented (2x)
+  Bisected to a commit in drm-tip
+
+[YELLOW]
+
+- [Bug 2] Needs info
+  Commented
+
+[GREEN]
+
+- [Package prj/pkg]
+  Committed: Update to 1.0
+
+- Hackweek planning
+"""
+
+
+def test_render_multi_week_header():
+    period = report.parse_period("2026-W46..2026-W48")
+    assert report.render([], period, name="me").startswith("work report - me - weeks 46-48\n")
+    custom = report.render([], period, header="{name}: {start} to {end}", name="me")
+    assert custom.startswith("me: 2026-11-09 to 2026-11-29\n")
+
+
+def test_render_matches_labs_example():
+    journal = [
+        JournalEntry(1, "2026-11-24T10:00:00+00:00", "Backported to fixes/linux-6.4 and SL-16.0.", "GREEN",
+                     "bugzilla:1281143", "Bug 1281143",
+                     "VUL-0: CVE-2026-89810: kernel: drm/amdkfd: Fix error path at svm_migrate_copy_to_ram"),
+        JournalEntry(2, "2026-11-25T10:00:00+00:00", "Backported to SL-16.0.", "GREEN",
+                     "bugzilla:1278209", "Bug 1278209",
+                     "VUL-0: CVE-2026-74419: kernel: accel/amdxdna: Adjust size for copy_to_user()"),
+    ]
+    text = report.render(report.build_entries([], journal, set()), WEEK_48, name="pjakobsson")
+    assert text == """\
+work report - pjakobsson - week 48
+
+[GREEN]
+
+- [Bug 1281143] VUL-0: CVE-2026-89810: kernel: drm/amdkfd: Fix error path
+  at svm_migrate_copy_to_ram
+  Backported to fixes/linux-6.4 and SL-16.0.
+
+- [Bug 1278209] VUL-0: CVE-2026-74419: kernel: accel/amdxdna: Adjust size
+  for copy_to_user()
+  Backported to SL-16.0.
+"""
+
+
+def test_render_empty_week():
+    assert "Nothing recorded." in report.render([], WEEK_48)
+
+
+def test_bugzilla_activities():
+    bug = {"id": 7, "summary": "Crash"}
+    history = [
+        {"who": EMAIL, "when": "2026-11-24T10:00:00Z", "changes": [
+            {"field_name": "status", "removed": "NEW", "added": "IN_PROGRESS"},
+            {"field_name": "cc", "removed": "", "added": "x@y"},
+            {"field_name": "flagtypes.name", "removed": f"needinfo?({EMAIL})", "added": ""},
+        ]},
+        {"who": EMAIL, "when": "2026-11-20T10:00:00Z", "changes": [  # before the week
+            {"field_name": "resolution", "removed": "", "added": "FIXED"}]},
+        {"who": "other@x", "when": "2026-11-24T10:00:00Z", "changes": [
+            {"field_name": "status", "removed": "IN_PROGRESS", "added": "RESOLVED"}]},
+    ]
+    texts = [a.text for a in bugzilla.history_activities(bug, history, EMAIL, START, END)]
+    assert texts == ["Status: NEW -> IN_PROGRESS", "Answered needinfo"]
+
+    comments = [
+        {"creator": EMAIL, "time": "2026-11-24T10:00:00Z", "count": 0},
+        {"creator": EMAIL, "time": "2026-11-25T10:00:00Z", "count": 3},
+        {"creator": "other@x", "time": "2026-11-25T10:00:00Z", "count": 4},
+    ]
+    acts = bugzilla.comment_activities(bug, comments, EMAIL, START, END)
+    assert [(a.ref, a.text) for a in acts] == [("Bug 7", "Reported"), ("Bug 7", "Commented")]
+
+
+def test_jira_activities():
+    issue = {
+        "key": "PED-1",
+        "fields": {
+            "summary": "Feature",
+            "created": "2026-11-24T10:00:00.000+0000",
+            "reporter": {"name": "me"},
+            "comment": {"comments": [
+                {"author": {"name": "me"}, "created": "2026-11-25T10:00:00.000+0000"},
+                {"author": {"name": "other"}, "created": "2026-11-25T11:00:00.000+0000"},
+            ]},
+        },
+        "changelog": {"histories": [
+            {"author": {"name": "me"}, "created": "2026-11-26T10:00:00.000+0000",
+             "items": [{"field": "status", "fromString": "Open", "toString": "In Progress"},
+                       {"field": "Rank", "fromString": "", "toString": ""}]},
+        ]},
+    }
+    texts = [a.text for a in jira.issue_activities(issue, "me", START, END)]
+    assert texts == ["Created", "Commented", "Status: Open -> In Progress"]
+
+
+def test_obs_request_activities_grouped_by_package():
+    root = ET.fromstring("""<collection>
+      <request id="5" creator="me">
+        <action type="submit"><source project="prj" package="pkg"/>
+          <target project="openSUSE:Factory" package="pkg"/></action>
+        <state name="accepted" who="dimstar" when="2026-11-25T10:00:00" created="2026-11-24T10:00:00"/>
+      </request>
+      <request id="6" creator="other">
+        <action type="submit"><source project="home:other" package="thing"/>
+          <target project="devel" package="thing"/></action>
+        <state name="declined" who="me" when="2026-11-26T10:00:00" created="2026-11-01T10:00:00"/>
+      </request>
+    </collection>""")
+    acts = obs.request_activities(root.iter("request"), "me", START, END, packages={("prj", "pkg")})
+    assert [(a.key, a.ref, a.title, a.text) for a in acts] == [
+        ("obs:prj/pkg", "Package prj/pkg", "", "SR#5 submit to openSUSE:Factory: submitted"),
+        ("obs:prj/pkg", "Package prj/pkg", "", "SR#5 submit to openSUSE:Factory: accepted by dimstar"),
+        ("obs:SR#6", "SR#6", "submit home:other/thing -> devel/thing", "Request: declined"),
+    ]
+
+
+def test_obs_commit_activities():
+    in_week = int(datetime(2026, 11, 24, tzinfo=timezone.utc).timestamp())
+    root = ET.fromstring(f"""<revisionlist>
+      <revision rev="1"><time>{in_week}</time><user>me</user><comment>- Update to 2.0
+- fix build</comment></revision>
+      <revision rev="2"><time>{in_week}</time><user>other</user><comment>x</comment></revision>
+      <revision rev="3"><time>{in_week - 30 * 86400}</time><user>me</user><comment>old</comment></revision>
+    </revisionlist>""")
+    acts = obs.commit_activities("prj", "pkg", root, "me", START, END)
+    assert [(a.key, a.text) for a in acts] == [("obs:prj/pkg", "Committed: Update to 2.0")]
+
+
+def test_store_journal_and_topic_events():
+    store = Store(":memory:")
+    topic = store.add_topic("Hackweek")
+    store.update_topic(topic.id, status="active")
+    store.update_topic(topic.id, notes="no status change")
+    store.update_topic(topic.id, status="done")
+    texts = [a.text for a in store.topic_activities("2000", "9999")]
+    assert texts == ["Started", "Status: open -> active", "Done"]
+
+    store.add_journal("in range", "YELLOW", ts="2026-11-24T10:00:00+00:00")
+    store.add_journal("too old", ts="2026-11-01T10:00:00+00:00")
+    week = store.journal(report.utc_iso(START), report.utc_iso(END))
+    assert [(e.text, e.rating) for e in week] == [("in range", "YELLOW")]
+    store.update_journal(week[0].id, "edited", "RED")
+    assert store.journal_entry(week[0].id).rating == "RED"
+    store.delete_journal(week[0].id)
+    assert len(store.journal()) == 1

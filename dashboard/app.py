@@ -1,0 +1,552 @@
+"""The Textual application."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from rich.text import Text
+from textual import work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import VerticalScroll
+from textual.widgets import DataTable, Footer, Header, Static, TabbedContent, TabPane
+
+from dashboard import report
+from dashboard.config import CONFIG_PATH, DATA_DIR, Config, load_config
+from dashboard.models import TOPIC_STATUSES, Item, JournalEntry, Topic, report_label
+from dashboard.screens import ConfirmScreen, JournalScreen, NoteScreen, PeriodScreen, ReportScreen, TopicScreen
+from dashboard.sources import SourceError, bugzilla, jira, obs
+from dashboard.store import Store
+
+SOURCES = {
+    "bugzilla": ("Bugzilla", bugzilla.fetch),
+    "jira": ("Jira", jira.fetch),
+    "obs": ("OBS", obs.fetch),
+}
+AUTO_REFRESH_SECONDS = 15 * 60
+TITLE_WIDTH = 70
+JOURNAL_WEEKS = 5  # how far back the Journal tab reaches
+RATING_STYLES = {"GREEN": "bold green", "YELLOW": "bold yellow", "RED": "bold red"}
+
+DISABLED_HINTS = {
+    "bugzilla": "Set email under [bugzilla] (the API key is read from ~/.bugzillarc).",
+    "jira": "Set a personal access token under [jira], or export JIRA_TOKEN.",
+    "obs": "Set user under [obs], or configure osc.",
+}
+
+
+def short_time(iso: str) -> str:
+    """Render an ISO timestamp as a compact local date/time."""
+    if not iso:
+        return ""
+    try:
+        ts = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return iso[:16]
+    if ts.tzinfo:
+        ts = ts.astimezone()
+    if ts.date() == datetime.now().date():
+        return ts.strftime("%H:%M")
+    return ts.strftime("%Y-%m-%d")
+
+
+def truncate(text: str, width: int = TITLE_WIDTH) -> str:
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+class Dashboard(App):
+    TITLE = "Dashboard"
+    CSS = """
+    TabbedContent {
+        height: 1fr;
+    }
+    DataTable {
+        height: 1fr;
+    }
+    #detail {
+        height: 14;
+        border-top: solid $accent;
+        padding: 0 1;
+    }
+    """
+    BINDINGS = [
+        Binding("q", "quit", "Quit"),
+        Binding("r", "refresh", "Refresh"),
+        Binding("o", "open", "Open"),
+        Binding("p", "pin", "Pin"),
+        Binding("e", "edit", "Edit/Note"),
+        Binding("n", "new_topic", "New topic"),
+        Binding("s", "cycle_status", "Topic status"),
+        Binding("j", "journal", "Log work"),
+        Binding("w", "report", "Report (last week)"),
+        Binding("W", "report_period", "Report for…"),
+        Binding("x", "delete", "Delete"),
+        Binding("y", "yank", "Copy URL", show=False),
+        Binding("1", "tab('overview')", "Overview", show=False),
+        Binding("2", "tab('bugzilla')", "Bugzilla", show=False),
+        Binding("3", "tab('jira')", "Jira", show=False),
+        Binding("4", "tab('obs')", "OBS", show=False),
+        Binding("5", "tab('topics')", "Topics", show=False),
+        Binding("6", "tab('journal')", "Journal", show=False),
+    ]
+
+    def __init__(self, config: Config, store: Store):
+        super().__init__()
+        self.config = config
+        self.store = store
+        self.items: dict[str, dict[str, Item]] = {name: {} for name in SOURCES}
+        self.state: dict[str, str] = {}  # per-source status text for the subtitle
+
+    # Layout
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with TabbedContent(id="tabs"):
+            with TabPane("Overview", id="overview"):
+                yield DataTable(id="table-overview")
+            for name, (label, _) in SOURCES.items():
+                with TabPane(label, id=name):
+                    yield DataTable(id=f"table-{name}")
+            with TabPane("Topics", id="topics"):
+                yield DataTable(id="table-topics")
+            with TabPane("Journal", id="journal"):
+                yield DataTable(id="table-journal")
+        with VerticalScroll(id="detail"):
+            yield Static(id="detail-text")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        for table in self.query(DataTable):
+            table.cursor_type = "row"
+            table.zebra_stripes = True
+        self.table("overview").add_columns(" ", "Source", "ID", "Status", "Title", "Updated")
+        for name in SOURCES:
+            self.table(name).add_columns(" ", "ID", "Pri", "Status", "Title", "Updated")
+        self.table("topics").add_columns(" ", "#", "Status", "Title", "Updated")
+        self.table("journal").add_columns("When", "Rating", "Item", "Text")
+
+        for name in SOURCES:
+            cached = self.store.load_cache(name)
+            if cached:
+                fetched, items = cached
+                self.items[name] = {i.key: i for i in items}
+                self.state[name] = f"cached {short_time(fetched)}"
+        self.populate_all()
+        self.action_refresh()
+        self.set_interval(AUTO_REFRESH_SECONDS, self.action_refresh)
+
+    def table(self, name: str) -> DataTable:
+        return self.query_one(f"#table-{name}", DataTable)
+
+    # Data loading
+
+    def source_config(self, name: str):
+        return getattr(self.config, name)
+
+    def action_refresh(self) -> None:
+        for name in SOURCES:
+            if self.source_config(name).enabled:
+                self.state[name] = "refreshing…"
+                self.refresh_source(name)
+            else:
+                self.state[name] = "off"
+        self.update_subtitle()
+
+    @work(group="refresh", exclusive=False)
+    async def refresh_source(self, name: str) -> None:
+        label, fetch = SOURCES[name]
+        try:
+            items = await fetch(self.source_config(name))
+        except SourceError as exc:
+            self.state[name] = "error"
+            self.notify(str(exc), title=label, severity="error", timeout=10)
+        except Exception as exc:  # network errors, bad responses, ...
+            self.state[name] = "error"
+            self.notify(f"{type(exc).__name__}: {exc}", title=label, severity="error", timeout=10)
+        else:
+            self.items[name] = {i.key: i for i in items}
+            self.store.save_cache(name, items)
+            self.state[name] = short_time(datetime.now().astimezone().isoformat())
+            self.populate_all()
+        self.update_subtitle()
+
+    def update_subtitle(self) -> None:
+        self.sub_title = " · ".join(
+            f"{label} {self.state.get(name, '')}".strip() for name, (label, _) in SOURCES.items()
+        )
+
+    # Table population
+
+    def markers(self, key: str, attention: bool = False, annotations=None) -> Text:
+        pinned, note = (annotations or {}).get(key, (False, ""))
+        text = Text()
+        text.append("★" if pinned else " ", style="yellow")
+        text.append("!" if attention else " ", style="bold red")
+        text.append("✎" if note.strip() else " ", style="cyan")
+        return text
+
+    def item_row(self, item: Item, annotations) -> tuple:
+        title = Text(truncate(item.title), style="bold" if item.attention else "")
+        status = Text(item.status, style="red" if item.attention else "")
+        return self.markers(item.key, item.attention, annotations), item.id, item.priority, status, title, short_time(item.updated)
+
+    def populate_all(self) -> None:
+        annotations = self.store.annotations()
+        for name in SOURCES:
+            rows = [self.item_row(i, annotations) for i in self.items[name].values()]
+            self.fill(self.table(name), rows, list(self.items[name]))
+            tab = self.query_one(TabbedContent).get_tab(name)
+            label = SOURCES[name][0]
+            attention = sum(i.attention for i in self.items[name].values())
+            if not self.source_config(name).enabled:
+                tab.label = f"{label} (off)"
+            else:
+                tab.label = f"{label} ({len(rows)}{f', {attention}!' if attention else ''})"
+
+        topics = self.store.topics()
+        status_style = {"active": "bold green", "open": "", "done": "dim"}
+        self.fill(
+            self.table("topics"),
+            [
+                (
+                    self.markers(t.key, annotations=annotations),
+                    str(t.id),
+                    Text(t.status, style=status_style.get(t.status, "")),
+                    Text(truncate(t.title), style="dim" if t.status == "done" else ""),
+                    short_time(t.updated),
+                )
+                for t in topics
+            ],
+            [t.key for t in topics],
+        )
+        open_topics = sum(t.status != "done" for t in topics)
+        self.query_one(TabbedContent).get_tab("topics").label = f"Topics ({open_topics})"
+
+        self.populate_journal()
+        self.populate_overview(annotations, topics)
+        self.update_detail()
+
+    def populate_journal(self) -> None:
+        """Recent journal entries: enough to review a multi-week report."""
+        today = datetime.now().date()
+        this_week = report.week_start(today)
+        entries = self.store.journal(report.utc_iso(report.week_start(today - timedelta(weeks=JOURNAL_WEEKS - 1))))
+        self.fill(
+            self.table("journal"),
+            [
+                (
+                    datetime.fromisoformat(e.ts).astimezone().strftime("%a %Y-%m-%d %H:%M"),
+                    Text(e.rating, style=RATING_STYLES.get(e.rating, "")),
+                    truncate(e.item_ref or e.item_title, 30),
+                    truncate(e.text),
+                )
+                for e in entries
+            ],
+            [e.key for e in entries],
+        )
+        current = sum(e.ts >= report.utc_iso(this_week) for e in entries)
+        self.query_one(TabbedContent).get_tab("journal").label = f"Journal ({current})"
+
+    def populate_overview(self, annotations, topics: list[Topic]) -> None:
+        """Everything that needs me now: pinned things, things needing attention, active topics."""
+        entries = []
+        for name, (label, _) in SOURCES.items():
+            for item in self.items[name].values():
+                pinned = annotations.get(item.key, (False, ""))[0]
+                if pinned or item.attention:
+                    rank = 0 if item.attention else 1
+                    entries.append((rank, item.key, (
+                        self.markers(item.key, item.attention, annotations),
+                        label, item.id, Text(item.status, style="red" if item.attention else ""),
+                        truncate(item.title), short_time(item.updated),
+                    )))
+        for topic in topics:
+            pinned = annotations.get(topic.key, (False, ""))[0]
+            if topic.status == "active" or (pinned and topic.status != "done"):
+                entries.append((1, topic.key, (
+                    self.markers(topic.key, annotations=annotations),
+                    "Topic", str(topic.id), Text(topic.status, style="bold green"),
+                    truncate(topic.title), short_time(topic.updated),
+                )))
+        entries.sort(key=lambda e: e[0])
+        self.fill(self.table("overview"), [e[2] for e in entries], [e[1] for e in entries])
+        self.query_one(TabbedContent).get_tab("overview").label = f"Overview ({len(entries)})"
+
+    def fill(self, table: DataTable, rows: list[tuple], keys: list[str]) -> None:
+        """Replace a table's rows, keeping the cursor on the same item where possible."""
+        current = self.row_key(table)
+        table.clear()
+        for key, row in zip(keys, rows):
+            table.add_row(*row, key=key)
+        if current in keys:
+            table.move_cursor(row=keys.index(current), animate=False)
+
+    # Selection helpers
+
+    def active_table(self) -> DataTable:
+        return self.table(self.query_one(TabbedContent).active or "overview")
+
+    @staticmethod
+    def row_key(table: DataTable) -> str | None:
+        if table.row_count == 0:
+            return None
+        try:
+            return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+        except Exception:
+            return None
+
+    def selected(self) -> Item | Topic | JournalEntry | None:
+        key = self.row_key(self.active_table())
+        if key is None:
+            return None
+        source, _, ident = key.partition(":")
+        if source == "topic":
+            return self.store.topic(int(ident))
+        if source == "journal":
+            return self.store.journal_entry(int(ident))
+        return self.items.get(source, {}).get(key)
+
+    # Detail pane
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.data_table is self.active_table():
+            self.update_detail()
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        self.active_table().focus()
+        self.update_detail()
+
+    def update_detail(self) -> None:
+        widget = self.query_one("#detail-text", Static)
+        selected = self.selected()
+        tab = self.query_one(TabbedContent).active
+        if selected is None:
+            if tab in SOURCES and not self.source_config(tab).enabled:
+                text = Text(f"{SOURCES[tab][0]} is not configured.\n", style="bold")
+                text.append(f"{DISABLED_HINTS[tab]}\nConfig file: {self.config.path}")
+                widget.update(text)
+            elif tab == "topics":
+                widget.update("No topics yet. Press [b]n[/b] to create one.")
+            elif tab == "journal":
+                widget.update(
+                    f"Nothing logged in the last {JOURNAL_WEEKS} weeks. Press [b]j[/b] on any row to log "
+                    "work on it, or here for work not tied to an item.\n[b]w[/b] opens last week's report, "
+                    "[b]W[/b] asks which weeks to cover."
+                )
+            elif tab == "overview":
+                widget.update("Nothing pinned or needing attention. Press [b]p[/b] on any row to pin it here.")
+            else:
+                widget.update("Nothing here.")
+            return
+
+        # Remote text is full of brackets ("[ECO] ..."), so build Text objects
+        # instead of markup strings.
+        if isinstance(selected, JournalEntry):
+            text = Text(f"[{selected.rating}] ", style=RATING_STYLES.get(selected.rating, ""))
+            ts = datetime.fromisoformat(selected.ts).astimezone()
+            text.append(f"{ts:%A %Y-%m-%d %H:%M}\n", style="bold")
+            if selected.item_key:
+                text.append(f"On: {' - '.join(p for p in (selected.item_ref, selected.item_title) if p)}\n")
+            text.append(f"\n{selected.text}")
+            widget.update(text)
+            return
+
+        pinned, note = self.store.annotation(selected.key)
+        text = Text("★ " if pinned else "", style="yellow")
+        if isinstance(selected, Topic):
+            text.append(f"Topic #{selected.id}: {selected.title}\n", style="bold")
+            text.append(
+                f"Status: {selected.status}   Created: {short_time(selected.created)}   "
+                f"Updated: {short_time(selected.updated)}\n\n{selected.notes}"
+            )
+        else:
+            meta = "   ".join(
+                part for part in (
+                    f"Status: {selected.status}" if selected.status else "",
+                    f"Priority: {selected.priority}" if selected.priority else "",
+                    f"Updated: {short_time(selected.updated)}" if selected.updated else "",
+                ) if part
+            )
+            text.append(f"{selected.id}: {selected.title}\n", style="bold")
+            text.append(f"{meta}\n")
+            text.append(selected.url, style=f"underline link {selected.url}" if selected.url else "")
+            text.append(f"\n{selected.detail}")
+            if note.strip():
+                text.append("\n\n✎ Note:\n", style="cyan")
+                text.append(note)
+        widget.update(text)
+
+    # Actions
+
+    def action_tab(self, tab: str) -> None:
+        self.query_one(TabbedContent).active = tab
+
+    def action_open(self) -> None:
+        selected = self.selected()
+        if isinstance(selected, Item) and selected.url:
+            self.open_url(selected.url)
+
+    def action_yank(self) -> None:
+        selected = self.selected()
+        if isinstance(selected, Item) and selected.url:
+            self.copy_to_clipboard(selected.url)
+            self.notify(f"Copied {selected.url}")
+
+    def action_pin(self) -> None:
+        selected = self.selected()
+        if not isinstance(selected, (Item, Topic)):
+            return
+        pinned, _ = self.store.annotation(selected.key)
+        self.store.set_pinned(selected.key, not pinned)
+        self.populate_all()
+
+    def action_edit(self) -> None:
+        selected = self.selected()
+        if isinstance(selected, Topic):
+            self.edit_topic(selected)
+        elif isinstance(selected, JournalEntry):
+
+            def update(result: tuple[str, str] | None) -> None:
+                if result is not None:
+                    self.store.update_journal(selected.id, *result)
+                    self.populate_all()
+
+            self.push_screen(JournalScreen("Edit journal entry", selected), update)
+        elif isinstance(selected, Item):
+            _, note = self.store.annotation(selected.key)
+
+            def save(result: str | None) -> None:
+                if result is not None:
+                    self.store.set_note(selected.key, result)
+                    self.populate_all()
+
+            self.push_screen(NoteScreen(selected.id, note), save)
+
+    def action_new_topic(self) -> None:
+        self.edit_topic(None)
+
+    def edit_topic(self, topic: Topic | None) -> None:
+        def save(result: tuple[str, str] | None) -> None:
+            if result is None:
+                return
+            title, notes = result
+            if topic is None:
+                self.store.add_topic(title, notes)
+            else:
+                self.store.update_topic(topic.id, title=title, notes=notes)
+            self.populate_all()
+
+        self.push_screen(TopicScreen(topic), save)
+
+    def action_cycle_status(self) -> None:
+        selected = self.selected()
+        if not isinstance(selected, Topic):
+            self.notify("Status can only be changed on topics", severity="warning")
+            return
+        idx = TOPIC_STATUSES.index(selected.status) if selected.status in TOPIC_STATUSES else -1
+        self.store.update_topic(selected.id, status=TOPIC_STATUSES[(idx + 1) % len(TOPIC_STATUSES)])
+        self.populate_all()
+
+    def action_delete(self) -> None:
+        selected = self.selected()
+        if isinstance(selected, Topic):
+            question, delete = f"Delete topic “{selected.title}”?", self.store.delete_topic
+        elif isinstance(selected, JournalEntry):
+            question, delete = f"Delete journal entry “{truncate(selected.text, 40)}”?", self.store.delete_journal
+        else:
+            return
+
+        def confirm(yes: bool | None) -> None:
+            if yes:
+                delete(selected.id)
+                self.populate_all()
+
+        self.push_screen(ConfirmScreen(question), confirm)
+
+    def action_journal(self) -> None:
+        """Log work, attached to the selected item or topic if there is one."""
+        selected = self.selected()
+        if isinstance(selected, (Item, Topic)):
+            ref, title = report_label(selected)
+            key, heading = selected.key, f"Log work on {' - '.join(p for p in (ref, title) if p)}"
+        else:
+            key, ref, title, heading = "", "", "", "Log work (not tied to an item)"
+
+        def save(result: tuple[str, str] | None) -> None:
+            if result is not None:
+                text, rating = result
+                self.store.add_journal(text, rating, key, ref, title)
+                self.populate_all()
+                self.notify("Logged")
+
+        self.push_screen(JournalScreen(truncate(heading, 90)), save)
+
+    def action_report(self) -> None:
+        self.open_report(report.parse_period("last"))
+
+    def action_report_period(self) -> None:
+        self.push_screen(PeriodScreen(), lambda period: period and self.open_report(period))
+
+    def open_report(self, period: report.Period) -> None:
+        self.push_screen(ReportScreen(self.config, self.store, period), lambda _: self.populate_all())
+
+
+def run_report(config: Config, store: Store, args: argparse.Namespace) -> int:
+    try:
+        period = report.parse_period(args.weeks)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if args.ai and not config.ollama.enabled:
+        print(f"--ai needs a model under [ollama] in {config.path}", file=sys.stderr)
+        return 2
+
+    def progress(done: int, total: int) -> None:
+        print(f"{config.ollama.model}: item {done + 1}/{total}", file=sys.stderr)
+
+    text, errors = asyncio.run(report.generate(config, store, period, args.ai, progress))
+    for error in errors:
+        print(f"warning: {error}", file=sys.stderr)
+    if not args.save:
+        print(text, end="")
+        return 0
+    path = report.report_path(config, period)
+    if path.exists() and not args.force:
+        print(f"{path} exists (it may contain your edits); use --force to overwrite", file=sys.stderr)
+        return 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    print(path)
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="dashboard", description="Track Bugzilla bugs, Jira issues, OBS packages and personal topics."
+    )
+    parser.add_argument("--config", type=Path, default=CONFIG_PATH, help=f"config file (default {CONFIG_PATH})")
+    parser.add_argument("--db", type=Path, default=DATA_DIR / "dashboard.db", help="local database")
+    commands = parser.add_subparsers(dest="command")
+    rep = commands.add_parser("report", help="generate the weekly report without the TUI")
+    rep.add_argument("--weeks", "--week", dest="weeks", metavar="PERIOD", help=report.PERIOD_HELP)
+    rep.add_argument("--ai", action="store_true", help="let the Ollama model write the item descriptions")
+    rep.add_argument("--save", action="store_true", help="write the report .txt instead of printing it")
+    rep.add_argument("--force", action="store_true", help="with --save, overwrite an existing report")
+    args = parser.parse_args()
+
+    config = load_config(args.config)
+    store = Store(args.db)
+    try:
+        if args.command == "report":
+            sys.exit(run_report(config, store, args))
+        Dashboard(config, store).run()
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    main()
