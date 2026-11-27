@@ -1,0 +1,160 @@
+import asyncio
+import subprocess
+from pathlib import Path
+
+from dashboard.config import KernelConfig
+from dashboard.sources import kernel
+from dashboard.store import Store
+
+PUSHED_OUTPUT = """\
+Security fix for CVE-2026-74419 bsc#1278209 with CVSS 3.3
+= 6e87001fe19f ("accel/amdxdna: Adjust size for copy_to_user()") merged v7.2-rc1~141^2~26^2~161
+Link: https://git.kernel.org/linus/6e87001fe19f251e2ae14373bc76554358a13df2
+SL-16.1: MANUAL: backport 6e87001fe19f251e2ae14373bc76554358a13df2 (Fixes: 850d71f6bf4c)
+\tWW pending PR through origin/users/pjakobsson/SL-16.1/for-next No build status
+SLE15-SP7: MANUAL: might need backport of 6e87001fe19f (Fixes: 850d71f6bf4c)
+All eligible branches have warnings. If they are correct then there is NO ACTION NEEDED for 6e87001fe19f
+ACTION NEEDED!
+
+WW already backported in following branches
+\torigin/fixes/linux-6.4 patches.suse/drm-amdkfd-Fix.patch patrik.jakobsson@suse.com (References: CVE-2026-74419 bsc#1278209)
+\torigin/SUSE-2024 patches.suse/drm-amdkfd-Fix.patch patrik.jakobsson@suse.com (References: CVE-2026-74419 bsc#1278209)
+"""
+
+
+def test_parse_check():
+    r = kernel.parse_check(PUSHED_OUTPUT)
+    assert (r.bug, r.cvss, r.summary) == ("1278209", "3.3", "ACTION NEEDED!")
+    assert r.needed == {"SL-16.1": "needed", "SLE15-SP7": "maybe"}
+    assert r.pending == {"SL-16.1"}
+    assert r.backported == {"fixes/linux-6.4", "SUSE-2024"}
+
+    done = kernel.parse_check("Security fix for CVE-1 bsc#2 with CVSS 5.3\nNO ACTION NEEDED: All relevant branches contain the fix!\n")
+    assert done.summary.startswith("NO ACTION NEEDED") and not done.needed
+
+
+def test_parse_grep_ignores_patch_bodies():
+    out = (
+        "origin/SL-16.0:patches.suse/a.patch:References: CVE-2026-1111 bsc#1\n"
+        "origin/SL-16.0:patches.suse/b.patch:  this text mentions CVE-2026-2222\n"
+        "origin/SL-16.1:blacklist.conf:abcdef1234 # CVE-2026-2222 bsc#2: not applicable\n"
+        "origin/SL-16.1:patches.suse/c.patch:References: CVE-2026-9999\n"
+    )
+    assert kernel.parse_grep(out, {"CVE-2026-1111", "CVE-2026-2222"}) == {
+        "origin/SL-16.0": {"CVE-2026-1111"},
+        "origin/SL-16.1": {"CVE-2026-2222"},
+    }
+
+
+def test_overall_state():
+    assert kernel.overall_state(["merged", "pushed"]) == "pushed"
+    assert kernel.overall_state(["merged", "needed", "pushed"]) == "needed"
+    assert kernel.overall_state(["merged"]) == "merged"
+    assert kernel.overall_state([]) == "no branches"
+
+
+# An end-to-end run against a throwaway "origin" and kernel-source clone.
+
+def git(cwd: Path, *args: str, date: str = "2026-11-25T12:00:00+01:00") -> str:
+    env = {"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date, "GIT_AUTHOR_NAME": "me",
+           "GIT_AUTHOR_EMAIL": "me@suse.de", "GIT_COMMITTER_NAME": "me", "GIT_COMMITTER_EMAIL": "me@suse.de",
+           "HOME": str(cwd), "PATH": "/usr/bin:/bin"}
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout
+
+
+def add_patch(repo: Path, name: str, cve: str, date: str) -> None:
+    (repo / "patches.suse").mkdir(exist_ok=True)
+    (repo / "patches.suse" / name).write_text(f"Subject: fix\nReferences: {cve} bsc#1\n\n---\n")
+    git(repo, "add", ".", date=date)
+    git(repo, "commit", "-q", "-m", f"fix ({cve} bsc#1).", date=date)
+
+
+def make_repos(tmp_path: Path) -> Path:
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git(origin, "init", "-q", "-b", "SL-16.0")
+    (origin / "series.conf").write_text("")
+    git(origin, "add", ".")
+    git(origin, "commit", "-q", "-m", "base", date="2026-11-01T12:00:00+00:00")
+    git(origin, "branch", "SL-16.1")
+    # CVE A: pushed to my SL-16.0 for-next and merged on 2026-11-27.
+    git(origin, "checkout", "-q", "-b", "users/me/SL-16.0/for-next", "SL-16.0")
+    add_patch(origin, "a.patch", "CVE-2026-1111", "2026-11-25T13:09:51+01:00")
+    git(origin, "checkout", "-q", "SL-16.0")
+    git(origin, "merge", "-q", "--no-ff", "-m", "Merge for-next", "users/me/SL-16.0/for-next",
+        date="2026-11-27T10:37:06+01:00")
+    # CVE B: pushed to my SL-16.1 for-next, not merged yet.
+    git(origin, "checkout", "-q", "-b", "users/me/SL-16.1/for-next", "SL-16.1")
+    add_patch(origin, "b.patch", "CVE-2026-2222", "2026-11-26T08:30:34+01:00")
+    git(origin, "checkout", "-q", "SL-16.0")
+
+    clone = tmp_path / "kernel-source"
+    git(tmp_path, "clone", "-q", str(origin), str(clone))
+    # The fake check script: CVE B still needs SL-16.1 (pending), C needs SLE15-SP7.
+    script = clone / "scripts" / "check-kernel-fix"
+    script.parent.mkdir()
+    script.write_text(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "CVE-2026-2222) printf 'Security fix for CVE-2026-2222 bsc#2 with CVSS 3.3\\n"
+        "SL-16.1: MANUAL: backport abc (Fixes: v6.12)\\n"
+        "\\tWW pending PR through origin/users/me/SL-16.1/for-next\\nACTION NEEDED!\\n' ;;\n"
+        "CVE-2026-3333) printf 'Security fix for CVE-2026-3333 bsc#3 with CVSS 7.0\\n"
+        "SLE15-SP7: MANUAL: backport def (Fixes: v6.4)\\nACTION NEEDED!\\n' ;;\n"
+        "*) echo 'NO ACTION NEEDED: All relevant branches contain the fix!' ;;\n"
+        "esac\n"
+    )
+    script.chmod(0o755)
+    return clone
+
+
+def test_update_end_to_end(tmp_path):
+    clone = make_repos(tmp_path)
+    cfg = KernelConfig(repo=str(clone), user="me")
+    store = Store(":memory:")
+    cves = {
+        "CVE-2026-1111": {"bug": "1", "title": "VUL-0: CVE-2026-1111: kernel: a"},
+        "CVE-2026-2222": {"bug": "2", "title": "VUL-0: CVE-2026-2222: kernel: b"},
+        "CVE-2026-3333": {"bug": "3", "title": "VUL-0: CVE-2026-3333: kernel: c"},
+    }
+    steps = []
+    errors = asyncio.run(kernel.update(cfg, store, cves, progress=steps.append))
+    assert errors == []
+    assert steps[0] == "git fetch origin…"
+
+    rows = {(r["cve"], r["branch"]): r for r in store.cve_branches()}
+    assert {k: r["state"] for k, r in rows.items()} == {
+        ("CVE-2026-1111", "SL-16.0"): "merged",
+        ("CVE-2026-2222", "SL-16.1"): "pushed",
+        ("CVE-2026-3333", "SLE15-SP7"): "needed",
+    }
+    # Dates come from git and are stored in UTC.
+    a = rows[("CVE-2026-1111", "SL-16.0")]
+    assert (a["pushed_at"], a["merged_at"]) == ("2026-11-25T12:09:51+00:00", "2026-11-27T09:37:06+00:00")
+    assert rows[("CVE-2026-2222", "SL-16.1")]["pushed_at"] == "2026-11-26T07:30:34+00:00"
+    assert store.cve("CVE-2026-3333")["cvss"] == "7.0"
+
+    # The weekly report gets the pushes and merges, filed under the bug.
+    acts = {(a.key, a.text) for a in store.cve_activities("2026-11-23", "2026-11-30")}
+    assert acts == {
+        ("bugzilla:1", "Pushed to for-next: SL-16.0"),
+        ("bugzilla:1", "Merged into: SL-16.0"),
+        ("bugzilla:2", "Pushed to for-next: SL-16.1"),
+    }
+
+    items = {i.id: i for i in kernel.cve_items(store, set(cves), "https://bz")}
+    assert items["CVE-2026-3333"].attention and items["CVE-2026-3333"].status == "needed"
+    assert items["CVE-2026-2222"].status == "pushed" and not items["CVE-2026-2222"].attention
+    assert items["CVE-2026-1111"].url == "https://bz/show_bug.cgi?id=1"
+    assert kernel.cve_items(store, {"CVE-2026-1111"}, "https://bz")[0].id == "CVE-2026-1111"
+
+    # Merge B upstream; the next run (script results cached) notices without re-running it.
+    origin = tmp_path / "origin"
+    git(origin, "checkout", "-q", "SL-16.1")
+    git(origin, "merge", "-q", "--no-ff", "-m", "Merge for-next", "users/me/SL-16.1/for-next",
+        date="2026-11-28T09:00:00+00:00")
+    (clone / "scripts" / "check-kernel-fix").write_text("#!/bin/sh\nexit 1\n")  # must not be called
+    asyncio.run(kernel.update(cfg, store, cves))
+    b = {r["branch"]: r for r in store.cve_branches("CVE-2026-2222")}["SL-16.1"]
+    assert (b["state"], b["merged_at"]) == ("merged", "2026-11-28T09:00:00+00:00")
+    assert store.cve("CVE-2026-2222")["summary"] == "ACTION NEEDED!"  # cached, not re-run

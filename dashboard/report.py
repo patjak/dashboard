@@ -258,7 +258,8 @@ async def collect(config: Config, store: Store, period: Period) -> tuple[list[Ac
     results = await asyncio.gather(
         *(fn(getattr(config, name), start, end) for name, fn in enabled), return_exceptions=True
     )
-    activities, errors = store.topic_activities(utc_iso(start), utc_iso(end)), []
+    activities = store.topic_activities(utc_iso(start), utc_iso(end)) + store.cve_activities(utc_iso(start), utc_iso(end))
+    errors = []
     for (name, _), result in zip(enabled, results):
         if isinstance(result, BaseException):
             errors.append(f"{name}: {result}")

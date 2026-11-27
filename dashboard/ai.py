@@ -40,7 +40,10 @@ Glossary: "Bug" and bsc# are SUSE Bugzilla bugs. "SR#" is an Open Build \
 Service submit request; "submit to <project>" sends a package change \
 there, and openSUSE:Factory is the Tumbleweed distribution. "Committed" \
 is a package change in the Open Build Service. "needinfo" is a request \
-for information on a bug."""
+for information on a bug. Kernel CVE fixes are backported to SUSE kernel \
+branches (SL-16.0, SL-16.1, SLE15-SP7, fixes/linux-6.4, ...): "Pushed to \
+for-next: <branch>" means the backport was submitted for that branch, \
+"Merged into: <branch>" means it was accepted there."""
 
 class OllamaUnavailable(SourceError):
     """The server or model can't be used at all; no point trying further items."""

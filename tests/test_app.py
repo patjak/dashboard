@@ -72,7 +72,7 @@ async def run_refresh_pin_and_topics(app, store):
         assert overview.row_count == 2
 
         # Create a topic, then make it active so it appears in the overview.
-        await pilot.press("5", "n")
+        await pilot.press("6", "n")
         await pilot.pause()
         app.screen.query_one(Input).value = "My topic"
         app.screen.query_one(TextArea).text = "notes here"

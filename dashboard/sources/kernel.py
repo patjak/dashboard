@@ -1,0 +1,330 @@
+"""CVE backport tracking in a kernel-source checkout.
+
+For each CVE in a bug assigned to me and each relevant branch:
+
+- merged: ``origin/<branch>`` has a patch with ``References: … CVE-…`` (or a
+  blacklist.conf entry for it)
+- pushed: only ``origin/users/<me>/<branch>/for-next`` has it
+- needed / maybe: scripts/check-kernel-fix asks for a backport and neither
+  ref has it yet
+
+Relevant branches are those whose for-next has the CVE, those the script
+names, and those already tracked. Branches that get the fix through a merge
+from another branch are left to the script, as it does itself.
+
+Everything is read from refs (after ``git fetch origin``); the checkout, its
+branches and working tree are never touched.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from dashboard.config import KernelConfig
+from dashboard.models import Item
+from dashboard.sources import SourceError
+
+CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,}\b")
+# Batch mode: fail instead of hanging on a password or host key prompt.
+GIT_ENV = {"GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=20", "GIT_TERMINAL_PROMPT": "0"}
+
+
+async def run(cfg: KernelConfig, *args: str, timeout: float = 120, check: bool = True) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        *args, cwd=cfg.path, env={**os.environ, **GIT_ENV},
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise SourceError(f"kernel: {args[0]} {args[1] if len(args) > 1 else ''} timed out") from None
+    # git grep exits 1 when nothing matches; that's not an error.
+    if check and proc.returncode not in (0, 1):
+        lines = err.decode(errors="replace").strip().splitlines()
+        raise SourceError(f"kernel: {lines[-1] if lines else f'{args[0]} exited with {proc.returncode}'}")
+    return out.decode(errors="replace")
+
+
+async def succeeds(cfg: KernelConfig, *args: str) -> bool:
+    proc = await asyncio.create_subprocess_exec(
+        *args, cwd=cfg.path, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+    )
+    return await proc.wait() == 0
+
+
+def utc(ts: str) -> str:
+    """Git's ISO dates carry the committer's offset; store UTC so they compare as strings."""
+    try:
+        return datetime.fromisoformat(ts.strip()).astimezone(timezone.utc).isoformat(timespec="seconds")
+    except ValueError:
+        return ""
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# check-kernel-fix
+
+@dataclass
+class CheckResult:
+    cvss: str = ""
+    bug: str = ""
+    summary: str = ""  # "ACTION NEEDED!", "NO ACTION NEEDED: …"
+    needed: dict[str, str] = field(default_factory=dict)  # branch -> "needed" | "maybe"
+    pending: set[str] = field(default_factory=set)  # branches with a pending PR
+    backported: set[str] = field(default_factory=set)
+
+
+ACTION_RE = re.compile(r"^(\S+): MANUAL: (might need )?backport\b")
+PENDING_RE = re.compile(r"^\s+WW pending PR through origin/users/[^/]+/(.+)/for-next\b")
+BACKPORTED_RE = re.compile(r"^\s+origin/(\S+) patches\.\S+")
+HEADER_RE = re.compile(r"^Security fix for (CVE-\S+)(?: bsc#(\d+))?(?: with CVSS ([\d.]+))?")
+
+
+def parse_check(output: str) -> CheckResult:
+    """Parse check-kernel-fix's default output. Unknown lines are ignored."""
+    result = CheckResult()
+    in_backported = False
+    for line in output.splitlines():
+        if m := HEADER_RE.match(line):
+            result.bug, result.cvss = m.group(2) or "", m.group(3) or ""
+        elif m := ACTION_RE.match(line):
+            result.needed[m.group(1)] = "maybe" if m.group(2) else "needed"
+        elif m := PENDING_RE.match(line):
+            result.pending.add(m.group(1))
+        elif line.startswith(("ACTION NEEDED", "NO ACTION NEEDED")):
+            result.summary = line.strip()
+        elif "already backported in following branches" in line:
+            in_backported = True
+        elif in_backported and (m := BACKPORTED_RE.match(line)):
+            result.backported.add(m.group(1))
+        elif in_backported and line.strip() and not line.startswith((" ", "\t")):
+            in_backported = False
+    return result
+
+
+async def check_kernel_fix(cfg: KernelConfig, cve: str) -> str:
+    return await run(cfg, "./scripts/check-kernel-fix", cve, timeout=600, check=False)
+
+
+# Refs
+
+async def fetch_origin(cfg: KernelConfig) -> None:
+    await run(cfg, "git", "fetch", "--quiet", "origin", timeout=900)
+
+
+async def for_next_branches(cfg: KernelConfig) -> dict[str, str]:
+    """branch -> my for-next ref, e.g. "SL-16.0" -> "origin/users/me/SL-16.0/for-next"."""
+    prefix = f"refs/remotes/origin/users/{cfg.user}/"
+    out = await run(cfg, "git", "for-each-ref", "--format=%(refname)", prefix)
+    refs = {}
+    for ref in out.split():
+        rest = ref[len(prefix):]
+        if rest.endswith("/for-next"):
+            refs[rest[: -len("/for-next")]] = ref[len("refs/remotes/"):]
+    return refs
+
+
+async def existing_refs(cfg: KernelConfig, refs: list[str]) -> set[str]:
+    out = await run(cfg, "git", "for-each-ref", "--format=%(refname:short)", *(f"refs/remotes/{r}" for r in refs))
+    return set(out.split())
+
+
+def parse_grep(output: str, cves: set[str]) -> dict[str, set[str]]:
+    """``git grep`` over several refs -> {ref: CVEs referenced in patches or blacklisted}."""
+    found: dict[str, set[str]] = {}
+    for line in output.splitlines():
+        # "<ref>:<path>:<line>"; refs contain no ':' and paths start with patches. or blacklist.conf
+        ref, _, rest = line.partition(":")
+        path, _, text = rest.partition(":")
+        if path.startswith("patches.") and not text.startswith("References:"):
+            continue
+        hits = cves.intersection(CVE_RE.findall(text))
+        if hits:
+            found.setdefault(ref, set()).update(hits)
+    return found
+
+
+async def refs_with_cves(cfg: KernelConfig, refs: list[str], cves: set[str]) -> dict[str, set[str]]:
+    if not refs or not cves:
+        return {}
+    pattern = "|".join(re.escape(c) for c in sorted(cves))
+    out = await run(
+        cfg, "git", "grep", "-E", "-e", rf"^References:.*({pattern})\b", "-e", rf"^[0-9a-f]{{7,}}\b.*({pattern})\b",
+        *refs, "--", "patches.suse", "patches.kernel.org", "blacklist.conf", timeout=300,
+    )
+    return parse_grep(out, cves)
+
+
+async def pushed_date(cfg: KernelConfig, cve: str, ref: str) -> str:
+    """Commit date of my latest commit mentioning ``cve`` on ``ref``."""
+    out = await run(cfg, "git", "log", "-1", "--since=2.years", "--format=%H %cI", "-F", f"--grep={cve}", ref)
+    return out.strip()
+
+
+async def merged_date(cfg: KernelConfig, commit: str, branch_ref: str) -> str:
+    """Date of the first merge that brought ``commit`` into ``branch_ref``; "" if it came another way."""
+    if not await succeeds(cfg, "git", "merge-base", "--is-ancestor", commit, branch_ref):
+        return ""
+    out = await run(cfg, "git", "rev-list", "--ancestry-path", "--merges", "--reverse", "--format=%cI",
+                    f"{commit}..{branch_ref}", timeout=300)
+    # rev-list --format prints "commit <sha>" lines followed by the formatted line.
+    dates = [line for line in out.splitlines() if not line.startswith("commit ")]
+    return utc(dates[0]) if dates else ""
+
+
+# Putting it together
+
+STATE_ORDER = ("needed", "maybe", "pushed", "merged")
+
+
+def stale(checked_at: str, hours: float) -> bool:
+    if not checked_at:
+        return True
+    try:
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(checked_at)
+    except ValueError:
+        return True
+    return age.total_seconds() > hours * 3600
+
+
+async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = False,
+                 progress=None) -> list[str]:
+    """Refresh tracking for ``cves`` ({cve: {"bug": ..., "title": ...}}). Returns errors.
+
+    ``progress(text)`` is called with a short status while working.
+    """
+    say = progress or (lambda text: None)
+    errors: list[str] = []
+    if cfg.fetch:
+        say("git fetch origin…")
+        try:
+            await fetch_origin(cfg)
+        except SourceError as exc:
+            errors.append(f"{exc} (using refs from the last fetch)")
+
+    for cve, info in cves.items():
+        store.save_cve(cve, bug=info.get("bug", ""), title=info.get("title", ""))
+
+    checks: dict[str, CheckResult] = {}
+    if cfg.check_script:
+        todo = [c for c in cves if force or stale((store.cve(c) or {}).get("checked_at", ""), cfg.refresh_hours)]
+        for i, cve in enumerate(todo, 1):
+            say(f"check-kernel-fix {cve} ({i}/{len(todo)})…")
+            output = await check_kernel_fix(cfg, cve)
+            result = parse_check(output)
+            store.save_cve(cve, cvss=result.cvss, summary=result.summary, output=output, checked_at=now())
+            checks[cve] = result
+        for cve in cves:
+            if cve not in checks:
+                checks[cve] = parse_check((store.cve(cve) or {}).get("output", ""))
+
+    say("checking branches…")
+    for_next = await for_next_branches(cfg)
+    in_for_next = await refs_with_cves(cfg, list(for_next.values()), set(cves))
+
+    candidates: dict[str, set[str]] = {cve: set() for cve in cves}
+    for branch, ref in for_next.items():
+        for cve in in_for_next.get(ref, ()):
+            candidates[cve].add(branch)
+    for cve in cves:
+        check = checks.get(cve, CheckResult())
+        candidates[cve] |= set(check.needed) | check.pending
+        candidates[cve] |= {row["branch"] for row in store.cve_branches(cve)}
+
+    origin_refs = sorted({f"origin/{b}" for bs in candidates.values() for b in bs})
+    existing = await existing_refs(cfg, origin_refs)
+    in_origin = await refs_with_cves(cfg, sorted(existing), set(cves))
+
+    for cve, branches in candidates.items():
+        previous = {row["branch"]: row for row in store.cve_branches(cve)}
+        check = checks.get(cve, CheckResult())
+        rows = []
+        for branch in sorted(branches):
+            prev = previous.get(branch, {})
+            fn_ref = for_next.get(branch)
+            pushed = fn_ref is not None and cve in in_for_next.get(fn_ref, set())
+            merged = cve in in_origin.get(f"origin/{branch}", set())
+            row = {"branch": branch, "pushed_at": prev.get("pushed_at", ""), "merged_at": prev.get("merged_at", "")}
+            if pushed and not row["pushed_at"]:
+                commit, _, date = (await pushed_date(cfg, cve, fn_ref)).partition(" ")
+                row["pushed_at"] = utc(date) if date else now()
+                row["_commit"] = commit
+            if merged:
+                if not row["merged_at"]:
+                    commit = row.get("_commit")
+                    if not commit and pushed:
+                        commit = (await pushed_date(cfg, cve, fn_ref)).partition(" ")[0]
+                    row["merged_at"] = (await merged_date(cfg, commit, f"origin/{branch}") if commit else "") or now()
+                row["state"] = "merged"
+            elif pushed:
+                row["state"] = "pushed"
+            elif branch in check.needed:
+                row["state"] = check.needed[branch]
+            else:
+                continue  # no longer relevant (e.g. the push was dropped)
+            row.pop("_commit", None)
+            rows.append(row)
+        store.set_cve_branches(cve, rows)
+    return errors
+
+
+# Display
+
+STATE_STYLES = {"needed": "bold red", "maybe": "yellow", "pushed": "cyan", "merged": "green"}
+
+
+def overall_state(states: list[str]) -> str:
+    """The least finished state across branches: needed < maybe < pushed < merged."""
+    if not states:
+        return "no branches"
+    return min(states, key=STATE_ORDER.index)
+
+
+def _day(ts: str) -> str:
+    try:
+        return datetime.fromisoformat(ts).astimezone().strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
+
+
+def cve_items(store, assigned: set[str] | None, bug_url: str) -> list[Item]:
+    """Items for the CVEs tab, from stored tracking. ``assigned`` limits them to CVEs of my current bugs."""
+    items = []
+    for row in store.cves():
+        if assigned is not None and row["cve"] not in assigned:
+            continue
+        branches = store.cve_branches(row["cve"])
+        lines = []
+        for b in branches:
+            dates = []
+            if b["merged_at"]:
+                dates.append(f"merged {_day(b['merged_at'])}")
+            if b["pushed_at"]:
+                dates.append(f"pushed {_day(b['pushed_at'])}")
+            lines.append(f"{b['branch']}: {b['state']}" + (f" ({', '.join(dates)})" if dates else ""))
+        if row["checked_at"]:
+            lines.append(f"\ncheck-kernel-fix, run {_day(row['checked_at'])}: {row['summary'] or '?'}")
+            lines.append(row["output"].rstrip())
+        states = [b["state"] for b in branches]
+        items.append(Item(
+            source="cves",
+            id=row["cve"],
+            title=row["title"],
+            status=overall_state(states),
+            priority=row["cvss"],
+            url=f"{bug_url.rstrip('/')}/show_bug.cgi?id={row['bug']}" if row["bug"] else "",
+            updated=max([b["merged_at"] or b["pushed_at"] for b in branches] or [""]),
+            kind="cve",
+            detail="\n".join(lines),
+            attention=any(s in ("needed", "maybe") for s in states),
+            extra={"bug": row["bug"], "branches": [(b["branch"], b["state"]) for b in branches]},
+        ))
+    return items

@@ -15,11 +15,11 @@ from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.widgets import DataTable, Footer, Header, Static, TabbedContent, TabPane
 
-from dashboard import report
+from dashboard import legacy, report
 from dashboard.config import CONFIG_PATH, DATA_DIR, Config, load_config
 from dashboard.models import TOPIC_STATUSES, Item, JournalEntry, Topic, report_label
 from dashboard.screens import ConfirmScreen, JournalScreen, NoteScreen, PeriodScreen, ReportScreen, TopicScreen
-from dashboard.sources import SourceError, bugzilla, jira, obs
+from dashboard.sources import SourceError, bugzilla, jira, kernel, obs
 from dashboard.store import Store
 
 SOURCES = {
@@ -28,6 +28,9 @@ SOURCES = {
     "obs": ("OBS", obs.fetch),
 }
 AUTO_REFRESH_SECONDS = 15 * 60
+# The CVE check fetches kernel-source and is heavier, so it follows Bugzilla
+# refreshes at most this often (or on demand with "c").
+CVE_RECHECK_SECONDS = 60 * 60
 TITLE_WIDTH = 70
 JOURNAL_WEEKS = 5  # how far back the Journal tab reaches
 RATING_STYLES = {"GREEN": "bold green", "YELLOW": "bold yellow", "RED": "bold red"}
@@ -86,12 +89,14 @@ class Dashboard(App):
         Binding("W", "report_period", "Report for…"),
         Binding("x", "delete", "Delete"),
         Binding("y", "yank", "Copy URL", show=False),
+        Binding("c", "check_cves", "Check CVEs"),
         Binding("1", "tab('overview')", "Overview", show=False),
         Binding("2", "tab('bugzilla')", "Bugzilla", show=False),
         Binding("3", "tab('jira')", "Jira", show=False),
         Binding("4", "tab('obs')", "OBS", show=False),
-        Binding("5", "tab('topics')", "Topics", show=False),
-        Binding("6", "tab('journal')", "Journal", show=False),
+        Binding("5", "tab('cves')", "CVEs", show=False),
+        Binding("6", "tab('topics')", "Topics", show=False),
+        Binding("7", "tab('journal')", "Journal", show=False),
     ]
 
     def __init__(self, config: Config, store: Store):
@@ -100,6 +105,8 @@ class Dashboard(App):
         self.store = store
         self.items: dict[str, dict[str, Item]] = {name: {} for name in SOURCES}
         self.state: dict[str, str] = {}  # per-source status text for the subtitle
+        self.cve_items: dict[str, Item] = {}
+        self.cves_checked: datetime | None = None
 
     # Layout
 
@@ -111,6 +118,8 @@ class Dashboard(App):
             for name, (label, _) in SOURCES.items():
                 with TabPane(label, id=name):
                     yield DataTable(id=f"table-{name}")
+            with TabPane("CVEs", id="cves"):
+                yield DataTable(id="table-cves")
             with TabPane("Topics", id="topics"):
                 yield DataTable(id="table-topics")
             with TabPane("Journal", id="journal"):
@@ -126,6 +135,7 @@ class Dashboard(App):
         self.table("overview").add_columns(" ", "Source", "ID", "Status", "Title", "Updated")
         for name in SOURCES:
             self.table(name).add_columns(" ", "ID", "Pri", "Status", "Title", "Updated")
+        self.table("cves").add_columns(" ", "CVE", "Bug", "CVSS", "Branches", "Title")
         self.table("topics").add_columns(" ", "#", "Status", "Title", "Updated")
         self.table("journal").add_columns("When", "Rating", "Item", "Text")
 
@@ -172,12 +182,60 @@ class Dashboard(App):
             self.store.save_cache(name, items)
             self.state[name] = short_time(datetime.now().astimezone().isoformat())
             self.populate_all()
+            if name == "bugzilla" and self.cves_due():
+                self.check_cves()
+        self.update_subtitle()
+
+    # CVE tracking
+
+    def assigned_cves(self) -> dict[str, dict]:
+        """CVEs of the bugs currently assigned to me: {cve: {"bug": ..., "title": ...}}."""
+        cves = {}
+        for item in self.items["bugzilla"].values():
+            # Older caches predate extra["cves"]; the summary has them too.
+            for cve in item.extra.get("cves") or kernel.CVE_RE.findall(item.title):
+                cves.setdefault(cve, {"bug": item.id, "title": item.title})
+        return cves
+
+    def cves_due(self) -> bool:
+        if not self.config.kernel.enabled:
+            return False
+        return self.cves_checked is None or (datetime.now() - self.cves_checked).total_seconds() > CVE_RECHECK_SECONDS
+
+    def action_check_cves(self) -> None:
+        if not self.config.kernel.enabled:
+            self.notify(f"Set repo (and user) under [kernel] in {self.config.path}", title="CVE tracking is off",
+                        severity="warning")
+        elif not self.items["bugzilla"]:
+            self.notify("CVEs come from the bugs assigned to you; Bugzilla has none (yet).", severity="warning")
+        else:
+            self.check_cves(force=True)
+
+    @work(group="cves", exclusive=True)
+    async def check_cves(self, force: bool = False) -> None:
+        self.cves_checked = datetime.now()
+
+        def progress(text: str) -> None:
+            self.state["cves"] = text
+            self.update_subtitle()
+
+        try:
+            errors = await kernel.update(self.config.kernel, self.store, self.assigned_cves(), force, progress)
+        except Exception as exc:  # git missing, repo gone, ...
+            errors = [f"{type(exc).__name__}: {exc}"]
+            self.state["cves"] = "error"
+        else:
+            self.state["cves"] = short_time(datetime.now().astimezone().isoformat())
+        for error in errors:
+            self.notify(error, title="CVEs", severity="error", timeout=10)
+        self.populate_all()
         self.update_subtitle()
 
     def update_subtitle(self) -> None:
-        self.sub_title = " · ".join(
-            f"{label} {self.state.get(name, '')}".strip() for name, (label, _) in SOURCES.items()
-        )
+        parts = [f"{label} {self.state.get(name, '')}".strip() for name, (label, _) in SOURCES.items()]
+        if self.config.kernel.enabled:
+            parts.append(f"CVEs {self.state.get('cves', '')}".strip())
+        self.sub_title = " · ".join(parts)
 
     # Table population
 
@@ -207,6 +265,8 @@ class Dashboard(App):
             else:
                 tab.label = f"{label} ({len(rows)}{f', {attention}!' if attention else ''})"
 
+        self.populate_cves(annotations)
+
         topics = self.store.topics()
         status_style = {"active": "bold green", "open": "", "done": "dim"}
         self.fill(
@@ -229,6 +289,31 @@ class Dashboard(App):
         self.populate_journal()
         self.populate_overview(annotations, topics)
         self.update_detail()
+
+    def populate_cves(self, annotations) -> None:
+        # Without Bugzilla data there is nothing to filter by, so show everything tracked.
+        assigned = set(self.assigned_cves()) if self.items["bugzilla"] else None
+        items = kernel.cve_items(self.store, assigned, self.config.bugzilla.web_url)
+        self.cve_items = {i.key: i for i in items}
+        rows = []
+        for item in items:
+            branches = Text()
+            for i, (branch, state) in enumerate(item.extra["branches"]):
+                if i:
+                    branches.append("  ")
+                branches.append(f"{branch} {state}", style=kernel.STATE_STYLES.get(state, ""))
+            if not item.extra["branches"]:
+                branches.append(item.status, style="dim")
+            title = Text(truncate(item.title.split(": ", 2)[-1], 60), style="bold" if item.attention else "")
+            rows.append((self.markers(item.key, item.attention, annotations), item.id,
+                         item.extra["bug"], item.priority, branches, title))
+        self.fill(self.table("cves"), rows, list(self.cve_items))
+        tab = self.query_one(TabbedContent).get_tab("cves")
+        attention = sum(i.attention for i in items)
+        if not self.config.kernel.enabled:
+            tab.label = "CVEs (off)"
+        else:
+            tab.label = f"CVEs ({len(items)}{f', {attention}!' if attention else ''})"
 
     def populate_journal(self) -> None:
         """Recent journal entries: enough to review a multi-week report."""
@@ -264,6 +349,14 @@ class Dashboard(App):
                         label, item.id, Text(item.status, style="red" if item.attention else ""),
                         truncate(item.title), short_time(item.updated),
                     )))
+        for item in self.cve_items.values():
+            pinned = annotations.get(item.key, (False, ""))[0]
+            if pinned or item.attention:
+                entries.append((0 if item.attention else 1, item.key, (
+                    self.markers(item.key, item.attention, annotations),
+                    "CVE", item.id, Text(item.status, style=kernel.STATE_STYLES.get(item.status, "")),
+                    truncate(item.title), short_time(item.updated),
+                )))
         for topic in topics:
             pinned = annotations.get(topic.key, (False, ""))[0]
             if topic.status == "active" or (pinned and topic.status != "done"):
@@ -308,6 +401,8 @@ class Dashboard(App):
             return self.store.topic(int(ident))
         if source == "journal":
             return self.store.journal_entry(int(ident))
+        if source == "cves":
+            return self.cve_items.get(key)
         return self.items.get(source, {}).get(key)
 
     # Detail pane
@@ -329,6 +424,16 @@ class Dashboard(App):
                 text = Text(f"{SOURCES[tab][0]} is not configured.\n", style="bold")
                 text.append(f"{DISABLED_HINTS[tab]}\nConfig file: {self.config.path}")
                 widget.update(text)
+            elif tab == "cves" and not self.config.kernel.enabled:
+                text = Text("CVE tracking is not configured.\n", style="bold")
+                text.append(f"Set repo under [kernel] to a kernel-source checkout ({self.config.kernel.path} "
+                            f"was not found).\nConfig file: {self.config.path}")
+                widget.update(text)
+            elif tab == "cves":
+                widget.update(
+                    "No CVEs tracked yet. They come from the open bugs assigned to you; "
+                    "press [b]c[/b] to check now (fetches kernel-source first)."
+                )
             elif tab == "topics":
                 widget.update("No topics yet. Press [b]n[/b] to create one.")
             elif tab == "journal":
@@ -367,7 +472,7 @@ class Dashboard(App):
             meta = "   ".join(
                 part for part in (
                     f"Status: {selected.status}" if selected.status else "",
-                    f"Priority: {selected.priority}" if selected.priority else "",
+                    f"{'CVSS' if selected.kind == 'cve' else 'Priority'}: {selected.priority}" if selected.priority else "",
                     f"Updated: {short_time(selected.updated)}" if selected.updated else "",
                 ) if part
             )
@@ -524,6 +629,38 @@ def run_report(config: Config, store: Store, args: argparse.Namespace) -> int:
     return 0
 
 
+def run_import(config: Config, store: Store, args: argparse.Namespace) -> int:
+    if not args.xml.exists():
+        print(f"{args.xml} not found", file=sys.stderr)
+        return 1
+    data = legacy.parse(args.xml)
+    titles: dict[str, str] = {}
+    bug_ids = [int(i.key.split(":")[1]) for i in data.items if i.kind == "bug"]
+    if bug_ids and not args.no_fetch and config.bugzilla.enabled:
+        print(f"Fetching {len(bug_ids)} bug summaries from Bugzilla…", file=sys.stderr)
+        try:
+            found = asyncio.run(bugzilla.summaries(config.bugzilla, bug_ids))
+            titles = {f"bugzilla:{bug_id}": summary for bug_id, summary in found.items()}
+        except Exception as exc:
+            print(f"warning: no bug summaries ({exc}); bugs are imported without titles", file=sys.stderr)
+    if args.dry_run:
+        # Import into an in-memory copy to report exactly what a real run would add.
+        target = Store(":memory:")
+        store.db.backup(target.db)
+    else:
+        target = store
+    stats = legacy.import_into(target, data, titles)
+    verb = "Would add" if args.dry_run else "Added"
+    print(f"{verb} {stats.topics} topics ({stats.done_topics} as done, idle for {legacy.ACTIVE_WEEKS}+ weeks), "
+          f"{stats.tracked} tracked bugs/packages, {stats.journal} journal entries, {stats.gitfixes} git fixes.")
+    if len(titles) < len(bug_ids) and titles:
+        print(f"{len(bug_ids) - len(titles)} bugs had no visible summary.")
+    if data.skipped:
+        print(f"Skipped {data.skipped} entries without a usable date or text.")
+    print(f"{args.xml} was not modified.")
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="dashboard", description="Track Bugzilla bugs, Jira issues, OBS packages and personal topics."
@@ -536,6 +673,10 @@ def main() -> None:
     rep.add_argument("--ai", action="store_true", help="let the Ollama model write the item descriptions")
     rep.add_argument("--save", action="store_true", help="write the report .txt instead of printing it")
     rep.add_argument("--force", action="store_true", help="with --save, overwrite an existing report")
+    imp = commands.add_parser("import-legacy", help="import the old dashboard's ~/.dashboard.xml (read only)")
+    imp.add_argument("--xml", type=Path, default=Path.home() / ".dashboard.xml", help="old storage file")
+    imp.add_argument("--dry-run", action="store_true", help="show what would be imported without writing")
+    imp.add_argument("--no-fetch", action="store_true", help="don't fetch bug summaries from Bugzilla")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -543,6 +684,8 @@ def main() -> None:
     try:
         if args.command == "report":
             sys.exit(run_report(config, store, args))
+        if args.command == "import-legacy":
+            sys.exit(run_import(config, store, args))
         Dashboard(config, store).run()
     finally:
         store.close()

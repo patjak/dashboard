@@ -41,6 +41,41 @@ CREATE TABLE IF NOT EXISTS topic_events (
     title    TEXT NOT NULL,
     text     TEXT NOT NULL
 );
+-- Bugs and packages I chose to follow (imported from the old dashboard).
+CREATE TABLE IF NOT EXISTS tracked (
+    key   TEXT PRIMARY KEY,
+    ref   TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    added TEXT NOT NULL
+);
+-- Kernel git fixes backported per release (imported from the old dashboard).
+CREATE TABLE IF NOT EXISTS gitfixes (
+    hash    TEXT NOT NULL,
+    release TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    date    TEXT NOT NULL,
+    status  TEXT NOT NULL,
+    PRIMARY KEY (hash, release)
+);
+-- CVE backport tracking: the last check-kernel-fix run per CVE ...
+CREATE TABLE IF NOT EXISTS cves (
+    cve        TEXT PRIMARY KEY,
+    bug        TEXT NOT NULL DEFAULT '',
+    title      TEXT NOT NULL DEFAULT '',
+    cvss       TEXT NOT NULL DEFAULT '',
+    summary    TEXT NOT NULL DEFAULT '',   -- the script's verdict line
+    output     TEXT NOT NULL DEFAULT '',   -- full script output
+    checked_at TEXT NOT NULL DEFAULT ''
+);
+-- ... and the state per branch. pushed_at/merged_at come from git when known.
+CREATE TABLE IF NOT EXISTS cve_branches (
+    cve       TEXT NOT NULL,
+    branch    TEXT NOT NULL,
+    state     TEXT NOT NULL,              -- needed, maybe, pushed, merged
+    pushed_at TEXT NOT NULL DEFAULT '',
+    merged_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (cve, branch)
+);
 CREATE TABLE IF NOT EXISTS cache (
     source  TEXT PRIMARY KEY,
     fetched TEXT NOT NULL,
@@ -77,15 +112,24 @@ class Store:
         row = self.db.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
         return Topic(**dict(row)) if row else None
 
-    def add_topic(self, title: str, notes: str = "", status: str = "open") -> Topic:
+    def add_topic(self, title: str, notes: str = "", status: str = "open",
+                  created: str | None = None, updated: str | None = None) -> Topic:
+        """Create a topic. With ``created`` (an import), no "Started" event is logged."""
         ts = now()
         with self.db:
             cur = self.db.execute(
                 "INSERT INTO topics (title, status, notes, created, updated) VALUES (?, ?, ?, ?, ?)",
-                (title, status, notes, ts, ts),
+                (title, status, notes, created or ts, updated or created or ts),
             )
-            self._topic_event(cur.lastrowid, title, "Started")
+            if created is None:
+                self._topic_event(cur.lastrowid, title, "Started")
         return self.topic(cur.lastrowid)
+
+    def find_topic(self, title: str, created: str) -> Topic | None:
+        row = self.db.execute(
+            "SELECT * FROM topics WHERE title = ? AND created = ?", (title, created)
+        ).fetchone()
+        return Topic(**dict(row)) if row else None
 
     def update_topic(self, topic_id: int, **fields) -> None:
         allowed = {k: v for k, v in fields.items() if k in ("title", "status", "notes")}
@@ -134,6 +178,11 @@ class Store:
             )
         return self.journal_entry(cur.lastrowid)
 
+    def has_journal(self, ts: str, item_key: str, text: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM journal WHERE ts = ? AND item_key = ? AND text = ?", (ts, item_key, text)
+        ).fetchone() is not None
+
     def journal_entry(self, entry_id: int) -> JournalEntry | None:
         row = self.db.execute("SELECT * FROM journal WHERE id = ?", (entry_id,)).fetchone()
         return JournalEntry(**dict(row)) if row else None
@@ -180,6 +229,79 @@ class Store:
                 "ON CONFLICT(key) DO UPDATE SET note = excluded.note",
                 (key, note),
             )
+
+    # Tracked items and git fixes
+
+    def track(self, key: str, ref: str, title: str = "", added: str | None = None) -> bool:
+        """Remember an item; an existing one only gets a missing title filled in. True if new."""
+        with self.db:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO tracked (key, ref, title, added) VALUES (?, ?, ?, ?)",
+                (key, ref, title, added or now()),
+            )
+            if not cur.rowcount and title:
+                self.db.execute("UPDATE tracked SET title = ? WHERE key = ? AND title = ''", (title, key))
+        return bool(cur.rowcount)
+
+    def tracked(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM tracked ORDER BY added")]
+
+    def add_gitfix(self, hash: str, release: str, subject: str, date: str, status: str) -> bool:
+        with self.db:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO gitfixes (hash, release, subject, date, status) VALUES (?, ?, ?, ?, ?)",
+                (hash, release, subject, date, status),
+            )
+        return bool(cur.rowcount)
+
+    # CVE tracking
+
+    def cve(self, cve: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM cves WHERE cve = ?", (cve,)).fetchone()
+        return dict(row) if row else None
+
+    def cves(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM cves ORDER BY cve DESC")]
+
+    def save_cve(self, cve: str, **fields) -> None:
+        allowed = {k: v for k, v in fields.items() if k in ("bug", "title", "cvss", "summary", "output", "checked_at")}
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO cves (cve) VALUES (?)", (cve,))
+            if allowed:
+                assignments = ", ".join(f"{k} = ?" for k in allowed)
+                self.db.execute(f"UPDATE cves SET {assignments} WHERE cve = ?", (*allowed.values(), cve))
+
+    def cve_branches(self, cve: str | None = None) -> list[dict]:
+        if cve is None:
+            rows = self.db.execute("SELECT * FROM cve_branches ORDER BY cve, branch")
+        else:
+            rows = self.db.execute("SELECT * FROM cve_branches WHERE cve = ? ORDER BY branch", (cve,))
+        return [dict(r) for r in rows]
+
+    def set_cve_branches(self, cve: str, branches: list[dict]) -> None:
+        """Replace a CVE's branch states with ``branches`` (dicts with branch, state, pushed_at, merged_at)."""
+        with self.db:
+            self.db.execute("DELETE FROM cve_branches WHERE cve = ?", (cve,))
+            self.db.executemany(
+                "INSERT INTO cve_branches (cve, branch, state, pushed_at, merged_at) VALUES (?, ?, ?, ?, ?)",
+                [(cve, b["branch"], b["state"], b.get("pushed_at", ""), b.get("merged_at", "")) for b in branches],
+            )
+
+    def cve_activities(self, start: str, end: str) -> list[Activity]:
+        """Pushes and merges within [start, end), filed under the CVE's bug for the report."""
+        rows = self.db.execute(
+            "SELECT b.*, c.bug, c.title FROM cve_branches b JOIN cves c USING (cve) "
+            "WHERE (b.pushed_at >= ? AND b.pushed_at < ?) OR (b.merged_at >= ? AND b.merged_at < ?)",
+            (start, end, start, end),
+        )
+        out = []
+        for r in rows:
+            key, ref = (f"bugzilla:{r['bug']}", f"Bug {r['bug']}") if r["bug"] else (f"cve:{r['cve']}", r["cve"])
+            if start <= r["pushed_at"] < end:
+                out.append(Activity(key, ref, r["title"], r["pushed_at"], f"Pushed to for-next: {r['branch']}"))
+            if start <= r["merged_at"] < end:
+                out.append(Activity(key, ref, r["title"], r["merged_at"], f"Merged into: {r['branch']}"))
+        return out
 
     # Cache of the last successful fetch per source
 

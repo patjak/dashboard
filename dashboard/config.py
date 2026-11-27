@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import configparser
 import os
+import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +50,17 @@ web_url = "https://build.opensuse.org"
 # where you are listed as maintainer directly).
 projects = []
 check_builds = true
+
+[kernel]
+# CVE backport tracking in a kernel-source checkout. For each CVE in a bug
+# assigned to me: "pushed" once it is in origin/users/<user>/<branch>/for-next,
+# "merged" once origin/<branch> has it, "needed" where scripts/check-kernel-fix
+# says a backport is still required.
+repo = "~/suse/kernel/kernel-source"
+# user = ""             # defaults to the local part of the repo's git user.email
+fetch = true             # git fetch origin before each check
+check_script = true      # run scripts/check-kernel-fix per CVE (slow; cached)
+refresh_hours = 6        # rerun check-kernel-fix for a CVE after this long
 
 [ollama]
 # Let a local model write the item descriptions of the weekly report
@@ -107,6 +119,23 @@ class ObsConfig:
 
 
 @dataclass
+class KernelConfig:
+    repo: str = "~/suse/kernel/kernel-source"
+    user: str = ""
+    fetch: bool = True
+    check_script: bool = True
+    refresh_hours: float = 6
+
+    @property
+    def path(self) -> Path:
+        return Path(self.repo).expanduser()
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.user) and (self.path / ".git").exists()
+
+
+@dataclass
 class OllamaConfig:
     url: str = "http://localhost:11434"
     model: str = ""
@@ -137,6 +166,7 @@ class Config:
     obs: ObsConfig
     report: ReportConfig = field(default_factory=ReportConfig)
     ollama: OllamaConfig = field(default_factory=OllamaConfig)
+    kernel: KernelConfig = field(default_factory=KernelConfig)
     path: Path = CONFIG_PATH
 
 
@@ -158,6 +188,17 @@ def _oscrc_user(apiurl: str) -> str:
         if parser.has_section(section):
             return parser[section].get("user", "")
     return ""
+
+
+def _git_user(repo: Path) -> str:
+    """"pjakobsson" from user.email pjakobsson@suse.de in the repo's git config."""
+    try:
+        email = subprocess.run(
+            ["git", "-C", str(repo), "config", "user.email"], capture_output=True, text=True, timeout=10
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return email.partition("@")[0]
 
 
 def _section(data: dict, cls, name: str):
@@ -184,4 +225,8 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     report = _section(data, ReportConfig, "report")
     ollama = _section(data, OllamaConfig, "ollama")
 
-    return Config(bugzilla=bz, jira=jira, obs=obs, report=report, ollama=ollama, path=path)
+    kernel = _section(data, KernelConfig, "kernel")
+    if not kernel.user and (kernel.path / ".git").exists():
+        kernel.user = _git_user(kernel.path)
+
+    return Config(bugzilla=bz, jira=jira, obs=obs, report=report, ollama=ollama, kernel=kernel, path=path)
