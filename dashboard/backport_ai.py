@@ -342,9 +342,11 @@ def _tool(name: str, description: str, properties: dict, required: list[str]) ->
 
 TREE_ARG = {"type": "string", "enum": list(TREES), "description": "; ".join(f"{k}: {v}" for k, v in TREES.items())}
 EDIT = {"type": "object", "properties": {
-    "file": {"type": "string", "description": "a file this patch touches"},
+    "file": {"type": "string", "description": "path in the tree; usually a file the patch touches, but others "
+                                              "and new files are allowed when needed"},
     "old": {"type": "string", "description": "exact text from the file in the suse tree, whole lines, including "
-                                             "indentation; must occur exactly once"},
+                                             "indentation; must occur exactly once. Empty only to create a new "
+                                             "file"},
     "new": {"type": "string", "description": "the replacement text"},
     "why": {"type": "string", "description": "one sentence: what this does and why it differs from upstream"},
 }, "required": ["file", "old", "new", "why"]}
@@ -397,8 +399,13 @@ other commits first, call give_up and say which.
 - Edits apply to files in the "suse" tree as they are now (the hunks that \
 applied are already in). "old" must be copied exactly from there, whole lines \
 with their indentation; read the code first with get_function or read_lines.
-- Only edit files the patch touches. Look things up instead of guessing; you \
-have a limited number of lookups.
+- Edits normally go to the files the patch touches. When the fix needs it you \
+may also edit another file (e.g. add a define to a header) or create a new one \
+("old" empty): SUSE patches are quilt patches and can carry any file. Keep \
+such additions small; if a whole missing feature would be needed, give_up and \
+name the commits.
+- Look things up instead of guessing; you have a limited number of lookups, \
+and repeating a lookup only gets a pointer to the earlier answer.
 Finish with propose_edits (or give_up)."""
 
 
@@ -457,18 +464,30 @@ def apply_edits(ws: Workspace, edits) -> list[str]:
     if problem:
         return [problem]
     problems, new_text = [], {}
-    allowed = {f.path for f in ws.files}
+    in_patch = {f.path for f in ws.files}
+    created: set[str] = set()
     for i, e in enumerate(edits, 1):
-        file, old, new = str(e.get("file", "")), str(e.get("old", "")), str(e.get("new", ""))
-        if file not in allowed:
-            problems.append(f"edit {i}: {file} is not a file this patch touches ({', '.join(sorted(allowed))})")
+        file, old, new = str(e.get("file", "")).strip().lstrip("/"), str(e.get("old", "")), str(e.get("new", ""))
+        if not file or ".." in Path(file).parts or file.startswith((".pc/", ".git/")):
+            problems.append(f"edit {i}: bad path {file!r}")
             continue
         text = new_text.get(file)
         if text is None:
-            path = ws.b / file
-            text = path.read_text(errors="replace") if path.exists() else ""
+            # Patch files are in b (with the hunks that applied); others come from the tree.
+            # SUSE patches are quilt patches, so the patch may carry extra or new files.
+            path = ws.b / file if file in in_patch else ws.base / file
+            exists = path.exists()
+            text = path.read_text(errors="replace") if exists else ""
+            if not exists:
+                if old.strip():
+                    problems.append(f"edit {i}: {file} doesn't exist; to create it, leave 'old' empty")
+                    continue
+                created.add(file)
         if not old.strip():
-            problems.append(f"edit {i}: 'old' is empty")
+            if file in created and not text:
+                new_text[file] = new
+                continue
+            problems.append(f"edit {i}: 'old' is empty (that only works to create a new file)")
             continue
         count = text.count(old)
         if count != 1:
@@ -481,6 +500,15 @@ def apply_edits(ws: Workspace, edits) -> list[str]:
         new_text[file] = text.replace(old, new, 1)
     if not problems:
         for file, text in new_text.items():
+            if file not in in_patch:
+                # Add the file to the patch, like `quilt add`: its old version goes to a/.
+                original = ws.base / file
+                for side in (ws.a, ws.b):
+                    (side / file).parent.mkdir(parents=True, exist_ok=True)
+                if original.exists():
+                    shutil.copyfile(original, ws.a / file)
+                ws.files.append(FilePatch(file, "", [], new=not original.exists()))
+                in_patch.add(file)
             (ws.b / file).write_text(text)
     return problems
 
@@ -523,6 +551,42 @@ class Session:
         self.lookups = 0
         self.num_ctx = 0
         self.can_think = True
+        self.numbered = 0  # lookups so far, for "[lookup #n]"
+        self.seen: dict[str, tuple[int, int]] = {}  # lookup key -> (number, message index)
+        self.reads: dict[tuple[str, str], list[tuple[int, int, int, int]]] = {}  # (tree, file) -> ranges
+
+    @staticmethod
+    def _key(name: str, args: dict) -> str:
+        return f"{name} {json.dumps(args, sort_keys=True)}"
+
+    def _available(self, index: int) -> bool:
+        """The earlier result is still in the conversation (not trimmed away)."""
+        return index < len(self.messages) and not self.messages[index]["content"].startswith("[trimmed")
+
+    def earlier(self, name: str, args: dict) -> str:
+        """A pointer to an earlier identical lookup (or a read_lines range already shown), else ""."""
+        if (hit := self.seen.get(self._key(name, args))) and self._available(hit[1]):
+            return f"Same as lookup #{hit[0]} above; nothing has changed since."
+        if name == "read_lines":
+            try:
+                start, end = int(args["start"]), int(args["end"])
+            except (KeyError, TypeError, ValueError):
+                return ""
+            end = min(end, start + READ_LIMIT - 1)
+            for s0, e0, number, index in self.reads.get((args.get("tree", ""), args.get("file", "")), []):
+                if s0 <= start and end <= e0 and self._available(index):
+                    return f"Lines {start}-{end} were already shown in lookup #{number} (lines {s0}-{e0})."
+        return ""
+
+    def remember(self, name: str, args: dict, index: int) -> None:
+        self.seen[self._key(name, args)] = (self.numbered, index)
+        if name == "read_lines":
+            try:
+                start, end = int(args["start"]), int(args["end"])
+            except (KeyError, TypeError, ValueError):
+                return
+            key = (args.get("tree", ""), args.get("file", ""))
+            self.reads.setdefault(key, []).append((start, min(end, start + READ_LIMIT - 1), self.numbered, index))
 
     async def inspect_model(self, client: httpx.AsyncClient) -> None:
         """Context size (0 in the config = the model's maximum) and whether it can think and call tools."""
@@ -629,8 +693,14 @@ class Session:
                     elif exhausted:
                         result = "No lookups left: call propose_edits or give_up now."
                     else:
-                        self.lookups += 1
-                        result = await self.tools.call(name, args)
                         shown = ", ".join(f"{k}={v}" for k, v in args.items())
-                        self.log(f"    ↳ {name}({shown[:90]}) → {len(result)} chars", "dim")
+                        if pointer := self.earlier(name, args):
+                            result = pointer  # free: doesn't count against the budget
+                            self.log(f"    ↳ {name}({shown[:90]}) → repeat, pointed to the earlier result", "dim")
+                        else:
+                            self.lookups += 1
+                            self.numbered += 1
+                            result = f"[lookup #{self.numbered}]\n" + await self.tools.call(name, args)
+                            self.remember(name, args, len(self.messages))
+                            self.log(f"    ↳ {name}({shown[:90]}) → {len(result)} chars", "dim")
                     self.messages.append({"role": "tool", "content": result, "tool_name": name})

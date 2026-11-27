@@ -68,6 +68,7 @@ branch_suffix = "-cves"  # commits go to the local branch <branch><suffix>
 scratch_dir = "/dev/shm/{user}"   # expanded kernel trees for apply checks; {user} = user above
 rapid = true             # sequence-patch --rapid (rapidquilt); --fast with patch(1) otherwise
 # signature = ""        # Acked-by line; defaults to the repo's git user.name <user.email>
+alt_scan = true          # let alt-lookup build/refresh its database (weekly; a full scan is ~30 s)
 
 [ollama]
 # Let a local model write the item descriptions of the weekly report
@@ -147,6 +148,7 @@ class KernelConfig:
     scratch_dir: str = "/dev/shm/{user}"  # expanded trees for apply checks; {user}: the user above
     rapid: bool = True  # sequence-patch --rapid when rapidquilt is installed
     signature: str = ""  # Acked-by; default "git user.name <user.email>" of the repo
+    alt_scan: bool = True  # let scripts/alt-commits/alt-lookup build/update its database (a full scan is ~30 s)
 
     @property
     def path(self) -> Path:

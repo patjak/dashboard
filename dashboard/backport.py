@@ -195,6 +195,8 @@ class Backporter:
         self.ollama = ollama  # the backport assistant, when a model is configured
         self.transport = transport  # for tests: a fake Ollama
         self._known: tuple[set[str], set[str]] | None = None
+        self._siblings: dict[str, list[str]] = {}
+        self._warned_db = False
 
     @property
     def cve(self) -> str:
@@ -274,6 +276,42 @@ class Backporter:
         code, out = await run(self.worktree, "git", "grep", "-l", "-i", "-E",
                               rf"^(Git-commit|Alt-commit|No-fix): *{sha}", "--", "patches.*")
         return out.split() if code == 0 else []
+
+    async def siblings(self, sha: str) -> list[str]:
+        """Other upstream commits carrying the same change.
+
+        From scripts/alt-commits/alt-lookup (cherry-pick tags, identical patch-ids, same
+        subject and author date), plus this commit's own "(cherry picked from ...)" lines.
+        """
+        if sha not in self._siblings:
+            found: list[str] = []
+            tool = self.cfg.path / "scripts" / "alt-commits" / "alt-lookup"
+            if tool.exists():
+                db = self.cfg.path / ".git" / "alt-commits.db"
+                if not db.exists() and not self.cfg.alt_scan and not self._warned_db:
+                    self._warned_db = True
+                    self.ui.log(f"  (alt-lookup has no database yet; run {tool.parent}/alt-scan once to build it)",
+                                "yellow")
+                args = [str(tool), sha] + ([] if self.cfg.alt_scan else ["--no-scan"])
+                # It must run in the main checkout: its database is in that .git directory.
+                proc = await asyncio.create_subprocess_exec(
+                    *args, cwd=self.cfg.path, env={**os.environ, **GIT_ENV, "LINUX_GIT": str(self.linux)},
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                out, _ = await proc.communicate()
+                found = re.findall(r"^([0-9a-f]{40})$", out.decode(errors="replace"), re.M)
+            message = (await run(self.linux, "git", "log", "-1", "--format=%b", sha))[1]
+            found += re.findall(r"\(cherry picked from commit ([0-9a-f]{12,40})\)", message)
+            self._siblings[sha] = [s for s in dict.fromkeys(found) if not sha.startswith(s)]
+        return self._siblings[sha]
+
+    async def backported_sibling(self, sha: str) -> tuple[str, str] | None:
+        """(sibling sha, SUSE patch or "blacklist.conf") when SUSE has the same change under another hash."""
+        for other in await self.siblings(sha):
+            if files := await self.already_backported(other):
+                return other, files[0]
+            if self.blacklisted(other):
+                return other, "blacklist.conf"
+        return None
 
     def blacklisted(self, sha: str) -> str:
         path = self.worktree / "blacklist.conf"
@@ -478,6 +516,19 @@ class Backporter:
         self.ui.log(f"  {sha[:12]} {subject}")
         if files := await self.already_backported(sha):
             return Outcome(sha, subject, "already", f"in {files[0]}")
+        if found := await self.backported_sibling(sha):
+            # The same fix reached mainline twice (e.g. via -next and -fixes); SUSE has the other one.
+            source, path = found
+            if path == "blacklist.conf":
+                return Outcome(sha, subject, "already", f"its sibling {source[:12]} is blacklisted")
+            self.ui.log(f"  It is a sibling (cherry-pick/duplicate) of {source[:12]}, which SUSE has in {path}.",
+                        "green")
+            key = "u" if self.assume_yes else await self.ui.ask(
+                f"Add {sha[:12]} as Alt-commit to that patch?", [("u", "add Alt-commit"), ("s", "skip")], "u")
+            if key == "u":
+                await self.use_alt_commit(path, sha)
+                return Outcome(sha, subject, "alt-commit", f"{path} (sibling of {source[:12]})")
+            return Outcome(sha, subject, "already", f"sibling of {source[:12]} in {path}")
         if line := self.blacklisted(sha):
             return Outcome(sha, subject, "already", f"blacklisted: {line}")
         if await self.in_base_kernel(sha):
@@ -591,6 +642,10 @@ class Backporter:
         backported, blacklisted = await self.known_commits()
         prerequisites = await backport_ai.find_prerequisites(ws, backported, blacklisted)
         for p in prerequisites:
+            # SUSE may have it under a sibling hash.
+            if p.status == "missing" and (found := await self.backported_sibling(p.sha)):
+                p.status = f"backported as {found[0][:12]}"
+        for p in prerequisites:
             style = "yellow" if p.status == "missing" else "dim"
             self.ui.log(f"    prerequisite? {p.sha[:12]} [{p.status}] {p.subject}", style)
         if not prerequisites:
@@ -620,6 +675,9 @@ class Backporter:
             if problems:
                 return problems
             text = await backport_ai.build_patch(ws, original, proposal.note, user)
+            if "\ndiff --git " not in text:
+                return ["These edits change nothing. If the fix is already in the SUSE code, call give_up and "
+                        "say where; otherwise make the edits that apply the fix."]
             patch_path.write_text(text)
             result = await self.check_applies(name)
             if not result.applies:

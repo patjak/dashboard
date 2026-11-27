@@ -100,6 +100,12 @@ for p in $(grep -E '^[[:space:]]+patches' series.conf | tr -d ' \\t'); do
 done
 echo "[ Tree: $tree ]"
 """
+# Siblings come from .git/alt-siblings: "<sha> <sibling>" lines, like the real database.
+ALT_LOOKUP = """#!/bin/sh
+for a; do case "$a" in --no-scan) ;; *) sha="$a" ;; esac; done
+[ -n "$LINUX_GIT" ] || exit 2
+grep -h "^$sha" .git/alt-siblings 2>/dev/null | cut -d' ' -f2 | grep . || { echo "Error: not found" >&2; exit 1; }
+"""
 SERIES_INSERT = """#!/bin/sh
 printf '\\t%s\\n' "$1" >> series.conf
 """
@@ -157,7 +163,7 @@ def world(tmp_path, request, monkeypatch):
     (origin / "rpm").mkdir()
     (origin / "rpm" / "config.sh").write_text("SRCVERSION=6.12\n")
     for name, text in (("scripts/sequence-patch", SEQUENCE_PATCH), ("scripts/git_sort/series_insert", SERIES_INSERT),
-                       ("scripts/log", LOG)):
+                       ("scripts/log", LOG), ("scripts/alt-commits/alt-lookup", ALT_LOOKUP)):
         path = origin / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
@@ -382,7 +388,7 @@ def test_ai_gives_up_then_skip(world):
 
 
 def test_ai_budget_limits_the_tools(world):
-    lookups = [FakeOllama.call("find_symbol", tree="suse", name="bar") for _ in range(3)]
+    lookups = [FakeOllama.call("find_symbol", tree="suse", name=n) for n in ("bar", "foo", "line")]
     porter, ui, fake = ai_porter(world, [*lookups, FakeOllama.call("give_up", reason="enough")], ["i", "s"])
     asyncio.run(porter.backport([world["b"]]))
     assert len(fake.requests[2]["tools"]) == len(backport_ai.TOOLS)
@@ -467,3 +473,105 @@ def test_normalize_edits():
     assert "isn't valid JSON" in backport_ai.normalize_edits("[{oops")[1]
     assert backport_ai.normalize_edits([])[1] == "'edits' is empty"
     assert "array" in backport_ai.normalize_edits(["text"])[1]
+
+
+def test_repeated_lookups_get_a_pointer(world):
+    replies = [
+        FakeOllama.call("read_lines", tree="suse", file="drivers/bar.c", start=1, end=10),
+        FakeOllama.call("read_lines", tree="suse", file="drivers/bar.c", start=1, end=10),  # identical
+        FakeOllama.call("read_lines", tree="suse", file="drivers/bar.c", start=3, end=6),  # inside #1
+        FakeOllama.call("read_lines", tree="suse", file="drivers/bar.c", start=8, end=14),  # partly new
+        FakeOllama.call("give_up", reason="done"),
+    ]
+    porter, ui, fake = ai_porter(world, replies, ["i", "s"])
+    asyncio.run(porter.backport([world["b"]]))
+    results = [m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"]
+    assert results[0].startswith("[lookup #1]")
+    assert results[1] == "Same as lookup #1 above; nothing has changed since."
+    assert results[2] == "Lines 3-6 were already shown in lookup #1 (lines 1-10)."
+    assert results[3].startswith("[lookup #2]")
+    assert sum("repeat, pointed" in line for line in ui.lines) == 2
+
+
+def test_ai_may_edit_other_files_and_create_new_ones(world):
+    right = {"file": "drivers/bar.c", "old": OLD5, "new": "bar line number 5 fixed\n", "why": "w"}
+    header = {"file": "drivers/foo.c", "old": "line 1\n", "new": "line 1 /* see bar.h */\n", "why": "w"}
+    new_file = {"file": "drivers/bar.h", "old": "", "new": "#define BAR 5\n", "why": "w"}
+    bad = {"file": "drivers/nope.c", "old": "x", "new": "y", "why": "w"}
+    replies = [FakeOllama.call("propose_edits", edits=[right, bad], note="n"),
+               FakeOllama.call("propose_edits", edits=[right, header, new_file], note="also a header")]
+    porter, ui, fake = ai_porter(world, replies, ["i", "c"])
+    outcomes = asyncio.run(porter.backport([world["b"]]))
+    assert [o.result for o in outcomes] == ["adapted"]
+    assert "drivers/nope.c doesn't exist; to create it, leave 'old' empty" in \
+        fake.requests[1]["messages"][-1]["content"]
+    patch = (porter.worktree / "patches.suse" / "bar-fix-line-5.patch").read_text()
+    assert "diff --git a/drivers/bar.c b/drivers/bar.c" in patch
+    assert "diff --git a/drivers/foo.c b/drivers/foo.c" in patch and "+line 1 /* see bar.h */" in patch
+    assert "diff --git a/drivers/bar.h b/drivers/bar.h\nnew file mode 100644\n--- /dev/null\n" in patch
+
+
+def test_cherry_pick_of_a_backported_commit(world):
+    porter, _, _ = run_backport(world, [world["a"]], ["y"])
+    linux = Path(world["cfg"].linux_git)
+    # The same fix again on mainline, cherry-picked from A (as drm -next/-fixes do).
+    git(linux, "checkout", "-q", "master")
+    (linux / "drivers" / "other.c").write_text("x\n")
+    git(linux, "add", ".")
+    git(linux, "commit", "-q", "-m", f"foo: fix line 10 again\n\n(cherry picked from commit {world['a']})")
+    git(linux, "tag", "v7.1-rc2")
+    cp = git(linux, "rev-parse", "HEAD")
+    porter, ui, outcomes = run_backport(world, [cp], ["u"])
+    assert [o.result for o in outcomes] == ["alt-commit"]
+    assert any("sibling (cherry-pick/duplicate) of" in line for line in ui.lines)
+    assert f"Alt-commit: {cp}" in (porter.worktree / "patches.suse" / "foo-fix-line-10.patch").read_text()
+    _, _, outcomes = run_backport(world, [cp], [])
+    assert outcomes[0].result == "already"  # now found directly
+
+
+def test_no_op_edits_are_rejected(world):
+    same = {"file": "drivers/bar.c", "old": OLD5, "new": OLD5, "why": "already fixed"}
+    replies = [FakeOllama.call("propose_edits", edits=[same], note="nothing"),
+               FakeOllama.call("give_up", reason="the fix is already there")]
+    porter, ui, fake = ai_porter(world, replies, ["i", "s"])
+    outcomes = asyncio.run(porter.backport([world["b"]]))
+    assert [o.result for o in outcomes] == ["skipped"]
+    assert "These edits change nothing" in fake.requests[1]["messages"][-1]["content"]
+
+
+
+def sibling(world, sha, other):
+    with open(world["clone"] / ".git" / "alt-siblings", "a") as f:
+        f.write(f"{sha} {other}\n")
+
+
+def test_alt_lookup_sibling_becomes_alt_commit(world):
+    run_backport(world, [world["a"]], ["y"])
+    # a2 carries A's change but no cherry-pick tag; only alt-lookup knows they belong together.
+    sibling(world, world["a2"], world["a"])
+    porter, ui, outcomes = run_backport(world, [world["a2"]], ["u"])
+    assert [o.result for o in outcomes] == ["alt-commit"]
+    assert any(f"sibling (cherry-pick/duplicate) of {world['a'][:12]}" in line for line in ui.lines)
+    assert f"Alt-commit: {world['a2']}" in (porter.worktree / "patches.suse" / "foo-fix-line-10.patch").read_text()
+
+
+def test_blacklisted_sibling(world):
+    run_backport(world, [world["b"]], ["b", "3"])
+    sibling(world, world["a"], world["b"])
+    _, _, outcomes = run_backport(world, [world["a"]], [])
+    assert outcomes[0].result == "already" and "is blacklisted" in outcomes[0].detail
+
+
+def test_prerequisite_backported_under_a_sibling(world):
+    # P is "missing", but SUSE has its sibling (A, for the sake of the test).
+    run_backport(world, [world["a"]], ["y"])
+    sibling(world, world["p"], world["a"])
+    _, ui, _ = run_backport(world, [world["b"]], ["s"])
+    assert any(world["p"][:12] in line and f"backported as {world['a'][:12]}" in line for line in ui.lines)
+    assert ui.questions[0][1][0] != "p"  # nothing missing to offer
+
+
+def test_missing_alt_database_is_mentioned_when_scans_are_off(world):
+    world["cfg"].alt_scan = False
+    _, ui, _ = run_backport(world, [world["a"]], ["y"])
+    assert any("alt-lookup has no database yet" in line for line in ui.lines)

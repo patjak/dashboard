@@ -78,6 +78,8 @@ SECTIONS = (
         Setting("rapid", "Use rapidquilt", "sequence-patch --rapid: one fast run with per-hunk hints. Off, or "
                 "without rapidquilt: --fast plus a patch(1) dry-run."),
         Setting("signature", "Acked-by", "Empty: the repo's git user.name <user.email>"),
+        Setting("alt_scan", "Let alt-lookup scan", "scripts/alt-commits/alt-lookup finds cherry-picks and "
+                "duplicates. On: it builds/refreshes its database when needed (~30 s). Off: --no-scan."),
     ), help="CVEs come from the open Bugzilla bugs assigned to you. The backport helper never pushes."),
     Section("ollama", "Ollama", OllamaConfig, (
         Setting("url", "Server URL"),

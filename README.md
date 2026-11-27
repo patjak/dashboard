@@ -125,7 +125,15 @@ dashboard backport -b SL-16.0 --refs "CVE-… bsc#…" 960c4a8069bf [more hashes
   to start if the worktree has uncommitted changes.
 - Per commit:
   1. Skipped when already backported (`Git-commit`/`Alt-commit`/`No-fix`),
-     blacklisted, or part of the base kernel.
+     blacklisted, or part of the base kernel. Siblings come from kernel-source's
+     `scripts/alt-commits/alt-lookup`: cherry-picks, identical diffs, and the
+     same subject plus author date. Its own "(cherry picked from …)" lines count
+     too. When SUSE has a sibling, the commit is offered as an `Alt-commit` on
+     that patch, and a blacklisted sibling is reported. Missing prerequisites
+     that SUSE has under a sibling hash count as backported.
+     alt-lookup keeps its database in the main checkout's
+     `.git/alt-commits.db`. With `alt_scan` (default) it builds and refreshes
+     it by itself; a full scan takes about 30 s.
   2. Otherwise format-patched from the upstream clone (`linux_git`, default
      `$LINUX_GIT`), tagged with `Git-commit`, `Patch-mainline` (first mainline
      tag, never a stable one), `References` and `Acked-by`, and inserted with
@@ -163,7 +171,12 @@ The failure menu has two extra helpers:
     `tool_budget` limits the lookups.
   - **Edits, not diffs.** It answers with exact old/new text edits. The
     dashboard applies them, rebuilds the patch with `diff -u` and adds the
-    model's note as `[user: …]` above `Acked-by`.
+    model's note as `[user: …]` above `Acked-by`. Edits may also touch files
+    outside the upstream patch (e.g. a header) or create new ones. They are
+    added to the patch the way `quilt add` would add them.
+  - **No repeats.** A lookup it already made (or a line range it has already
+    read) gets a pointer to the earlier result instead of the same text again,
+    and doesn't count against `tool_budget`.
   - **Checked.** The rebuilt patch is checked with sequence-patch and, with
     `compile_check`, by building the touched objects. Problems go back to the
     model, for up to `attempts` tries.
