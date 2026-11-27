@@ -61,6 +61,13 @@ repo = "~/suse/kernel/kernel-source"
 fetch = true             # git fetch origin before each check
 check_script = true      # run scripts/check-kernel-fix per CVE (slow; cached)
 refresh_hours = 6        # rerun check-kernel-fix for a CVE after this long
+# Backporting (b in the CVEs tab, B anywhere, or `dashboard backport`). Never pushes.
+# linux_git = ""        # upstream Linux clone; defaults to $LINUX_GIT
+branch_suffix = "-cves"  # commits go to the local branch <branch><suffix>
+# worktree_dir = "~/.local/share/dashboard/worktrees"   # one git worktree per branch
+scratch_dir = "/dev/shm/{user}"   # expanded kernel trees for apply checks; {user} = user above
+rapid = true             # sequence-patch --rapid (rapidquilt); --fast with patch(1) otherwise
+# signature = ""        # Acked-by line; defaults to the repo's git user.name <user.email>
 
 [ollama]
 # Let a local model write the item descriptions of the weekly report
@@ -69,6 +76,14 @@ url = "http://localhost:11434"
 model = ""               # e.g. "qwen3.8:27b"; empty disables AI writing
 temperature = 0.2
 timeout = 300            # seconds per item
+num_ctx = 0              # context window; 0 = the model's maximum (one value avoids reloads)
+# Backport assistant: helps adapt patches that don't apply (in the backport flow).
+# backport_model = ""   # defaults to model; a code model may do better
+backport_think = "low"   # off, low, medium, high
+backport_timeout = 1800  # seconds per model reply
+tool_budget = 25         # code lookups per attempt
+attempts = 3             # tries per patch
+compile_check = true     # build the touched files before offering the result
 
 [report]
 # Weekly report (SUSE Labs format).
@@ -125,10 +140,21 @@ class KernelConfig:
     fetch: bool = True
     check_script: bool = True
     refresh_hours: float = 6
+    # Backporting
+    linux_git: str = ""  # upstream Linux clone; default $LINUX_GIT
+    branch_suffix: str = "-cves"  # local work branch: <branch><suffix>
+    worktree_dir: str = str(DATA_DIR / "worktrees")
+    scratch_dir: str = "/dev/shm/{user}"  # expanded trees for apply checks; {user}: the user above
+    rapid: bool = True  # sequence-patch --rapid when rapidquilt is installed
+    signature: str = ""  # Acked-by; default "git user.name <user.email>" of the repo
 
     @property
     def path(self) -> Path:
         return Path(self.repo).expanduser()
+
+    @property
+    def linux_path(self) -> Path:
+        return Path(self.linux_git or os.environ.get("LINUX_GIT", "")).expanduser()
 
     @property
     def enabled(self) -> bool:
@@ -141,6 +167,20 @@ class OllamaConfig:
     model: str = ""
     temperature: float = 0.2
     timeout: float = 300
+    # Context window for every request. 0 = the model's maximum. One value for
+    # all uses on purpose: Ollama reloads the model when num_ctx changes.
+    num_ctx: int = 0
+    # Backport assistant (helps with patches that don't apply)
+    backport_model: str = ""  # empty: model
+    backport_think: str = "low"  # off, low, medium, high/xhigh: reasoning before answering
+    backport_timeout: float = 1800  # seconds per model reply; long prompts are slow on CPU/iGPU
+    tool_budget: int = 25  # lookups the model may do per attempt
+    attempts: int = 3  # tries per patch, each fed the previous failure
+    compile_check: bool = True  # build the touched objects before offering the result
+
+    @property
+    def assistant_model(self) -> str:
+        return self.backport_model or self.model
 
     @property
     def enabled(self) -> bool:

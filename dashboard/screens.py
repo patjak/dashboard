@@ -1,15 +1,18 @@
-"""Modal dialogs: topics, notes, journal entries and the weekly report editor."""
+"""Screens and dialogs: topics, notes, journal entries, the report editor and settings."""
 
 from __future__ import annotations
 
+from rich.text import Text
 from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, Footer, Input, Label, RadioButton, RadioSet, TextArea
+from textual.widgets import (
+    Button, Footer, Input, Label, RadioButton, RadioSet, RichLog, Static, Switch, TabbedContent, TabPane, TextArea,
+)
 
-from dashboard import report
+from dashboard import backport, report, settings
 from dashboard.config import Config
 from dashboard.models import RATINGS, JournalEntry, Topic
 from dashboard.store import Store
@@ -316,3 +319,369 @@ class ReportScreen(Screen):
                 self.dismiss()
 
         self.app.push_screen(ConfirmScreen("Close without saving the report?"), confirm)
+
+
+class SettingsScreen(Screen[bool]):
+    """Edit config.toml. Dismisses with True when saved."""
+
+    DEFAULT_CSS = """
+    SettingsScreen #heading {
+        padding: 0 1;
+        background: $accent;
+        width: 100%;
+    }
+    SettingsScreen TabbedContent {
+        height: 1fr;
+    }
+    SettingsScreen VerticalScroll {
+        padding: 0 2;
+    }
+    SettingsScreen .setting-label {
+        margin-top: 1;
+        text-style: bold;
+    }
+    SettingsScreen .setting-help, SettingsScreen .notes {
+        color: $text-muted;
+    }
+    SettingsScreen .notes {
+        margin-top: 1;
+    }
+    SettingsScreen .buttons {
+        height: auto;
+        margin: 1 0;
+    }
+    SettingsScreen .buttons Button {
+        margin-right: 2;
+    }
+    SettingsScreen .test-result {
+        margin-top: 1;
+    }
+    """
+    BINDINGS = [
+        Binding("ctrl+s", "save", "Save", priority=True),
+        Binding("escape", "close", "Close", priority=True),
+    ]
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        self.initial = settings.form_values(path)
+
+    def compose(self) -> ComposeResult:
+        yield Label(f"Settings  →  {self.path}", id="heading")
+        notes = settings.fallback_notes(self.initial)
+        with TabbedContent():
+            for section in settings.SECTIONS:
+                with TabPane(section.title, id=f"settings-{section.name}"):
+                    with VerticalScroll():
+                        if section.help:
+                            yield Static(section.help, classes="setting-help")
+                        for st in section.settings:
+                            value = self.initial[section.name][st.key]
+                            widget_id = f"{section.name}--{st.key}"
+                            yield Label(st.label, classes="setting-label")
+                            if settings.kind(section, st.key) is bool:
+                                yield Switch(value=bool(value), id=widget_id)
+                            else:
+                                shown = ", ".join(value) if isinstance(value, list) else str(value)
+                                yield Input(shown, id=widget_id, password=st.secret)
+                            if st.help:
+                                yield Static(st.help, classes="setting-help")
+                        yield Static("\n".join(notes[section.name]), classes="notes", id=f"notes-{section.name}")
+                        with Horizontal(classes="buttons"):
+                            if section.name in settings.TESTS:
+                                yield Button("Test", id=f"test-{section.name}")
+                            yield Button("Save", variant="primary", id=f"save-{section.name}")
+                        yield Static("", classes="test-result", id=f"result-{section.name}")
+        yield Footer()
+
+    def collect(self) -> dict[str, dict]:
+        """Typed values from the form. Raises ValueError for bad input."""
+        values: dict[str, dict] = {}
+        for section in settings.SECTIONS:
+            values[section.name] = {}
+            for st in section.settings:
+                widget = self.query_one(f"#{section.name}--{st.key}")
+                raw = widget.value
+                values[section.name][st.key] = settings.parse_value(section, st.key, raw)
+        return values
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id or ""
+        if button_id.startswith("test-"):
+            self.run_test(button_id.removeprefix("test-"))
+        elif button_id.startswith("save-"):
+            self.action_save()
+
+    @work(group="settings-test")
+    async def run_test(self, name: str) -> None:
+        result = self.query_one(f"#result-{name}", Static)
+        try:
+            values = self.collect()
+        except ValueError as exc:
+            result.update(Text(str(exc), style="red"))
+            return
+        result.update(Text("Testing…", style="dim"))
+        try:
+            message = await settings.TESTS[name](values[name])
+        except settings.TestFailed as exc:
+            result.update(Text(f"✗ {exc}", style="bold red"))
+        except Exception as exc:  # network errors and the like
+            result.update(Text(f"✗ {type(exc).__name__}: {exc}", style="bold red"))
+        else:
+            result.update(Text(f"✓ {message}", style="bold green"))
+
+    def action_save(self) -> None:
+        try:
+            values = self.collect()
+            settings.save(self.path, values)
+        except ValueError as exc:
+            self.notify(str(exc), severity="error")
+            return
+        self.dismiss(True)
+
+    def on_mount(self) -> None:
+        self.opened_with = self.collect()
+
+    def action_close(self) -> None:
+        try:
+            unchanged = self.collect() == self.opened_with
+        except ValueError:
+            unchanged = False
+        if unchanged:
+            self.dismiss(False)
+            return
+
+        def confirm(yes: bool | None) -> None:
+            if yes:
+                self.dismiss(False)
+
+        self.app.push_screen(ConfirmScreen("Close settings without saving?"), confirm)
+
+
+class ChoiceScreen(ModalScreen[str]):
+    """A question with one key per answer; dismisses with the chosen key."""
+
+    DEFAULT_CSS = DIALOG_CSS + """
+    ChoiceScreen .choices {
+        height: auto;
+        margin-top: 1;
+    }
+    ChoiceScreen .choices Button {
+        margin-right: 1;
+    }
+    """
+
+    def __init__(self, question: str, choices: list[tuple[str, str]], default: str):
+        super().__init__()
+        self.question = question
+        self.choices = choices
+        self.default = default
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label(self.question)
+            with Horizontal(classes="choices"):
+                for key, label in self.choices:
+                    yield Button(f"({key}) {label}", id=f"choice-{key}",
+                                 variant="primary" if key == self.default else "default")
+
+    def on_mount(self) -> None:
+        self.query_one(f"#choice-{self.default}", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id.removeprefix("choice-"))
+
+    def on_key(self, event) -> None:
+        if event.character and any(event.character == k for k, _ in self.choices):
+            event.stop()
+            self.dismiss(event.character)
+
+
+class TextScreen(ModalScreen[str]):
+    DEFAULT_CSS = DIALOG_CSS
+
+    def __init__(self, question: str):
+        super().__init__()
+        self.question = question
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label(self.question)
+            yield Input(id="text")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value)
+
+
+class ViewScreen(ModalScreen[None]):
+    """Read-only text, e.g. a patch."""
+
+    DEFAULT_CSS = """
+    ViewScreen {
+        align: center middle;
+    }
+    ViewScreen TextArea {
+        width: 95%;
+        height: 90%;
+        border: thick $accent;
+    }
+    """
+    BINDINGS = [Binding("escape,q", "close", "Close")]
+
+    def __init__(self, title: str, text: str):
+        super().__init__()
+        self.title_text = title
+        self.text = text
+
+    def compose(self) -> ComposeResult:
+        area = TextArea(self.text, read_only=True, show_line_numbers=False, soft_wrap=False)
+        area.border_title = f"{self.title_text} (Esc closes)"
+        yield area
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class BackportDialog(ModalScreen[dict | None]):
+    """What to backport where. Dismisses with {branch, commits, refs, mainline} or None."""
+
+    DEFAULT_CSS = DIALOG_CSS
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, plan: backport.CvePlan | None = None, suffix: str = "-cves"):
+        super().__init__()
+        self.plan = plan
+        self.suffix = suffix
+
+    def compose(self) -> ComposeResult:
+        plan = self.plan
+        branch = next(iter(sorted(plan.commits)), "") if plan else ""
+        with Vertical(classes="dialog"):
+            yield Label(f"Backport {plan.cve}" if plan else "Backport upstream commits")
+            if plan and plan.commits:
+                needed = ", ".join(f"{b} ({plan.check.needed.get(b, '')} {sha[:12]})"
+                                   for b, sha in sorted(plan.commits.items()))
+                yield Static(f"check-kernel-fix: {needed}", classes="setting-help")
+            elif plan:
+                yield Static(f"check-kernel-fix names no branch: {plan.check.summary or 'no result yet'}",
+                             classes="setting-help")
+            yield Label(f"Target branch (work goes to <branch>{self.suffix}, never pushed)")
+            yield Input(branch, id="branch", placeholder="e.g. SL-16.0")
+            yield Label("Upstream commits (space separated; empty: the CVE's commit for that branch)")
+            yield Input(plan.commits.get(branch, "") if plan else "", id="commits")
+            yield Label("References")
+            yield Input(plan.refs if plan else "git-fixes", id="refs")
+            yield Label("Patch-mainline (only if a commit isn't in a release tag yet)")
+            yield Input("", id="mainline")
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Start", variant="primary", id="start")
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        # Follow the branch with the CVE's commit for it.
+        if event.input.id == "branch" and self.plan:
+            commits = self.query_one("#commits", Input)
+            known = set(self.plan.commits.values())
+            if not commits.value or commits.value in known:
+                commits.value = self.plan.commits.get(event.value.strip(), "")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "start":
+            self.start()
+        else:
+            self.dismiss(None)
+
+    def on_input_submitted(self) -> None:
+        self.start()
+
+    def start(self) -> None:
+        values = {name: self.query_one(f"#{name}", Input).value.strip()
+                  for name in ("branch", "commits", "refs", "mainline")}
+        if not values["branch"] or not values["commits"]:
+            self.notify("Needs a branch and at least one commit", severity="warning")
+            return
+        values["commits"] = values["commits"].split()
+        self.dismiss(values)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ScreenUi:
+    """The Ui protocol of dashboard.backport: the log goes to the screen, questions are dialogs."""
+
+    def __init__(self, screen: Screen):
+        self.screen = screen
+
+    def log(self, text: str, style: str = "") -> None:
+        self.screen.query_one(RichLog).write(Text(text, style=style))
+
+    async def ask(self, question: str, choices: list[tuple[str, str]], default: str) -> str:
+        return await self.screen.app.push_screen_wait(ChoiceScreen(question, choices, default))
+
+    async def text(self, question: str) -> str:
+        return await self.screen.app.push_screen_wait(TextScreen(question))
+
+    async def view(self, title: str, text: str) -> None:
+        await self.screen.app.push_screen_wait(ViewScreen(title, text))
+
+
+class BackportScreen(Screen):
+    """Runs a backport and shows its log; questions come up as dialogs."""
+
+    DEFAULT_CSS = """
+    BackportScreen #heading {
+        padding: 0 1;
+        background: $accent;
+        width: 100%;
+    }
+    BackportScreen RichLog {
+        height: 1fr;
+    }
+    """
+    BINDINGS = [Binding("escape", "close", "Close")]
+
+    def __init__(self, config: Config, request: dict):
+        super().__init__()
+        self.config = config
+        self.request = request
+        self.running = False
+
+    def compose(self) -> ComposeResult:
+        branch = self.request["branch"]
+        yield Label(f"Backport to {branch}{self.config.kernel.branch_suffix} (local only, never pushed)",
+                    id="heading")
+        yield RichLog(wrap=True, markup=False, highlight=False)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.ui = ScreenUi(self)
+        self.run_backport()
+
+    @work(exclusive=True)
+    async def run_backport(self) -> None:
+        self.running = True
+        r = self.request
+        porter = backport.Backporter(self.config.kernel, r["branch"], self.ui, r["refs"] or "git-fixes",
+                                     r["mainline"], ollama=self.config.ollama)
+        try:
+            outcomes = await porter.backport(r["commits"])
+            self.ui.log("")
+            for o in outcomes:
+                self.ui.log(f"{o.result:12} {o.sha[:12]} {o.subject}", "bold")
+            for line in await porter.summary():
+                self.ui.log(line, "bold cyan")
+        except backport.BackportError as exc:
+            self.ui.log(str(exc), "bold red")
+        except Exception as exc:  # keep the log readable instead of crashing the app
+            self.ui.log(f"{type(exc).__name__}: {exc}", "bold red")
+        finally:
+            self.running = False
+            self.ui.log("\nDone. Esc closes.", "dim")
+
+    def action_close(self) -> None:
+        if self.running:
+            self.notify("Still working; use (a) abort at the next question to stop.", severity="warning")
+            return
+        self.dismiss()

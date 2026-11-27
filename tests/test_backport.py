@@ -1,0 +1,469 @@
+import asyncio
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+
+from dashboard import backport, backport_ai
+from dashboard.config import KernelConfig, OllamaConfig
+
+SAMPLE = """\
+From abc Mon Sep 17 00:00:00 2001
+From: Dev <dev@example.com>
+Date: Sun, 23 Aug 2026 15:22:54 -0500
+Subject: [PATCH] drm/foo: fix a thing
+ that wraps
+
+Body text.
+
+Signed-off-by: Dev <dev@example.com>
+---
+ foo.c | 1 +
+"""
+
+
+def test_add_tags():
+    text = backport.add_tags(SAMPLE, ["Git-commit: abc", "Patch-mainline: v7.3-rc1"], "Me <me@suse.de>")
+    lines = text.splitlines()
+    i = lines.index(" that wraps")
+    assert lines[i + 1:i + 3] == ["Git-commit: abc", "Patch-mainline: v7.3-rc1"]
+    assert "Signed-off-by: Dev <dev@example.com>\nAcked-by: Me <me@suse.de>\n---\n" in text
+    with pytest.raises(ValueError):
+        backport.add_tags("no headers", [])
+
+
+def test_helpers():
+    assert backport.mainline_from_describe("v7.3-rc1~12^2^2~6\n") == "v7.3-rc1"
+    assert backport.mainline_from_describe("v7.2") == "v7.2"
+    a = "diff --git a/x b/x\nindex 111..222 100644\n@@ -10,3 +10,4 @@ int f()\n+x\n"
+    b = "diff --git a/x b/x\nindex 333..444 100644\n@@ -99,3 +99,4 @@ int f()\n+x\n"
+    assert backport.strip_diff(a) == backport.strip_diff(b)
+    assert backport.safe_name("fixes/linux-6.4-cves") == "fixes_linux-6.4-cves"
+
+
+def test_mainline_tag_ignores_stable_tags(world):
+    porter = backport.Backporter(world["cfg"], "SL-16.0", FakeUi([]), fetch=False)
+    assert asyncio.run(porter.mainline_tag(world["a"])) == "v7.1-rc1"
+    # Only in a stable tag: no mainline release yet.
+    assert asyncio.run(porter.mainline_tag(world["stable"])) == ""
+
+    plan = backport.plan_from_check("CVE-2026-1", (
+        "Security fix for CVE-2026-1 bsc#42 with CVSS 5.3\n"
+        "SL-16.0: MANUAL: backport 960c4a8069bfd352c48cc88592618f1ebe24c69e (Fixes: v6.12)\nACTION NEEDED!\n"))
+    assert plan.refs == "CVE-2026-1 bsc#42"
+    assert plan.commits == {"SL-16.0": "960c4a8069bfd352c48cc88592618f1ebe24c69e"}
+
+
+# A small upstream repo, an "origin" kernel-source and its clone, with fake
+# series_insert / sequence-patch / log scripts that really apply the series.
+
+ENV = {"GIT_AUTHOR_NAME": "Dev", "GIT_AUTHOR_EMAIL": "dev@example.com", "GIT_COMMITTER_NAME": "Dev",
+       "GIT_COMMITTER_EMAIL": "dev@example.com", "PATH": "/usr/bin:/bin"}
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, env={**ENV, "HOME": str(cwd)}, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def commit_file(repo: Path, path: str, text: str, msg: str) -> str:
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text(text)
+    git(repo, "add", path)
+    git(repo, "commit", "-q", "-m", msg)
+    return git(repo, "rev-parse", "HEAD")
+
+
+FOO = "".join(f"line {i}\n" for i in range(1, 21))
+BAR = "".join(f"bar line number {i}\n" for i in range(1, 21))
+OLD5 = "bar line five, the old way\n"  # how v6.12 (and so SUSE) has line 5
+
+# Applies the series with patch(1). With --rapid it reports failures the way
+# rapidquilt does ("Patch <name> FAILED" plus indented details).
+SEQUENCE_PATCH = """#!/bin/sh
+dir=; stop=; rapid=
+for a; do case "$a" in --fast) ;; --rapid) rapid=1 ;; --dir=*) dir="${a#--dir=}" ;; *) stop="$a" ;; esac; done
+here=$(pwd); tree="$dir/linux-6.12-test"; log="$dir/patch-6.12.log"
+rm -rf "$tree"; mkdir -p "$tree"; cp -r vanilla/. "$tree/"; : > "$log"
+for p in $(grep -E '^[[:space:]]+patches' series.conf | tr -d ' \\t'); do
+  [ "$p" = "$stop" ] && break
+  patch -d "$tree" -p1 -s --force < "$here/$p" >> "$log" 2>&1 || {
+    if [ -n "$rapid" ]; then
+      echo "Patch $p FAILED"; echo "  File $(grep -m1 '^+++ b/' "$here/$p" | cut -c7-) FAILED"; echo "    Hunk #1: FAILED"
+    else
+      echo "All-in-one patch failed (not rolled back)."; echo "Logfile: $log"
+    fi
+    echo "[ Tree: $tree ]"; exit 1; }
+done
+echo "[ Tree: $tree ]"
+"""
+SERIES_INSERT = """#!/bin/sh
+printf '\\t%s\\n' "$1" >> series.conf
+"""
+LOG = """#!/bin/sh
+git add series.conf patches.suse
+subject=$(git diff --cached --name-only -- patches.suse | head -1 | xargs grep -h '^Subject:' | sed 's/^Subject: //')
+git commit -q -m "$subject (from scripts/log)."
+"""
+
+
+@pytest.fixture(params=["rapid", "fast"])
+def world(tmp_path, request, monkeypatch):
+    # Both apply-check paths; rapid only needs `rapidquilt` to be on PATH.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "rapidquilt").write_text("#!/bin/sh\n")
+    (bin_dir / "rapidquilt").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    rapid = request.param == "rapid"
+    linux = tmp_path / "linux"
+    linux.mkdir()
+    git(linux, "init", "-q", "-b", "master")
+    commit_file(linux, "drivers/foo.c", FOO, "initial")
+    commit_file(linux, "drivers/bar.c", BAR.replace("bar line number 5\n", OLD5), "add bar")
+    git(linux, "tag", "v6.12")
+    a = commit_file(linux, "drivers/foo.c", FOO.replace("line 10\n", "line 10 fixed\n"), "foo: fix line 10")
+    # P rewrites line 5; the fix B builds on that, so B needs P first.
+    p = commit_file(linux, "drivers/bar.c", BAR, "bar: modernize line 5")
+    b = commit_file(linux, "drivers/bar.c", BAR.replace("bar line number 5\n", "bar line number 5 fixed\n"),
+                    "bar: fix line 5")
+    # The same change as A under another hash, merged through another tree.
+    git(linux, "checkout", "-q", "-b", "side", "v6.12")
+    commit_file(linux, "README", "side\n", "side: unrelated change")
+    a2 = commit_file(linux, "drivers/foo.c", FOO.replace("line 10\n", "line 10 fixed\n"), "foo: fix line 10")
+    git(linux, "checkout", "-q", "master")
+    git(linux, "merge", "-q", "--no-ff", "-m", "Merge side", "side")
+    git(linux, "tag", "v7.1-rc1")
+    # Something only in a stable release.
+    git(linux, "checkout", "-q", "-b", "stable", "v6.12")
+    stable = commit_file(linux, "drivers/foo.c", FOO + "stable\n", "foo: stable-only change")
+    git(linux, "tag", "v6.12.1")
+    git(linux, "checkout", "-q", "master")
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git(origin, "init", "-q", "-b", "SL-16.0")
+    (origin / "vanilla" / "drivers").mkdir(parents=True)
+    (origin / "vanilla" / "drivers" / "foo.c").write_text(FOO)
+    # SUSE's bar.c is v6.12's, without P, so upstream B won't apply.
+    (origin / "vanilla" / "drivers" / "bar.c").write_text(BAR.replace("bar line number 5\n", OLD5))
+    (origin / "patches.suse").mkdir()
+    (origin / "patches.suse" / ".keep").write_text("")
+    (origin / "series.conf").write_text("# series\n")
+    (origin / "blacklist.conf").write_text("# blacklist\n")
+    (origin / "rpm").mkdir()
+    (origin / "rpm" / "config.sh").write_text("SRCVERSION=6.12\n")
+    for name, text in (("scripts/sequence-patch", SEQUENCE_PATCH), ("scripts/git_sort/series_insert", SERIES_INSERT),
+                       ("scripts/log", LOG)):
+        path = origin / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+    git(origin, "add", ".")
+    git(origin, "commit", "-q", "-m", "kernel-source")
+
+    clone = tmp_path / "kernel-source"
+    git(tmp_path, "clone", "-q", str(origin), str(clone))
+    git(clone, "config", "user.name", "Me")
+    git(clone, "config", "user.email", "me@suse.de")
+    cfg = KernelConfig(repo=str(clone), user="me", linux_git=str(linux), worktree_dir=str(tmp_path / "worktrees"),
+                       scratch_dir=str(tmp_path / "scratch-{user}"), rapid=rapid)
+    return {"cfg": cfg, "a": a, "b": b, "p": p, "a2": a2, "stable": stable, "origin": origin, "clone": clone}
+
+
+class FakeUi:
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.questions = []
+        self.lines = []
+
+    def log(self, text, style=""):
+        self.lines.append(text)
+
+    async def ask(self, question, choices, default):
+        self.questions.append((question, [k for k, _ in choices]))
+        return self.answers.pop(0)
+
+    async def text(self, question):
+        return self.answers.pop(0)
+
+    async def view(self, title, text):
+        self.lines.append(f"VIEW {title}")
+
+
+def run_backport(world, shas, answers, **kw):
+    ui = FakeUi(answers)
+    porter = backport.Backporter(world["cfg"], "SL-16.0", ui, refs="CVE-2026-1 bsc#42", fetch=False, **kw)
+    outcomes = asyncio.run(porter.backport(shas))
+    return porter, ui, outcomes
+
+
+def test_backport_flow(world):
+    origin_heads = git(world["origin"], "show-ref")
+
+    # A applies (view it first, then backport); B doesn't (skip).
+    porter, ui, outcomes = run_backport(world, [world["a"][:12], world["b"]], ["v", "y", "s"])
+    assert [o.result for o in outcomes] == ["committed", "skipped"]
+    assert ui.questions[0][1] == ["y", "v", "b", "s", "a"]
+    # The failure offers the missing prerequisite P first, then keep.
+    assert ui.questions[2][1][:2] == ["p", "k"]
+    assert any("prerequisite?" in line and world["p"][:12] in line and "[missing]" in line for line in ui.lines)
+    assert any(line.startswith("VIEW") for line in ui.lines)
+    assert any("FAILED" in line for line in ui.lines)  # the hunk report
+    if world["cfg"].rapid:
+        assert any(line.strip() == "Patch patches.suse/bar-fix-line-5.patch FAILED" for line in ui.lines)
+        assert (porter.scratch / "rapidquilt.log").exists()
+    assert porter.scratch.parent.name == "scratch-me"  # {user} filled in
+
+    wt = porter.worktree
+    assert wt.name == "SL-16.0-cves" and git(wt, "status", "--porcelain") == ""
+    assert git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "SL-16.0-cves"
+    assert git(wt, "log", "-1", "--format=%s") == "foo: fix line 10 (from scripts/log)."
+    patch = (wt / "patches.suse" / "foo-fix-line-10.patch").read_text()
+    assert f"Git-commit: {world['a']}\nPatch-mainline: v7.1-rc1\nReferences: CVE-2026-1 bsc#42\n" in patch
+    assert "Acked-by: Me <me@suse.de>\n---\n" in patch
+    # The user's checkout was not touched, and nothing went to origin.
+    assert git(world["clone"], "rev-parse", "--abbrev-ref", "HEAD") == "SL-16.0"
+    assert git(world["clone"], "status", "--porcelain") == ""
+    assert git(world["origin"], "show-ref") == origin_heads
+    summary = asyncio.run(porter.summary())
+    assert summary[0] == "SL-16.0-cves is 1 commits ahead of origin/SL-16.0. Nothing was pushed."
+    assert "push origin SL-16.0-cves:users/me/SL-16.0/for-next" in summary[-1]
+
+    # Running again: A is already there; B gets blacklisted with a reason.
+    _, _, outcomes = run_backport(world, [world["a"], world["b"]], ["b", "3"])
+    assert [o.result for o in outcomes] == ["already", "blacklisted"]
+    assert f"{world['b']} # CVE-2026-1 not applicable\n" in (wt / "blacklist.conf").read_text()
+    assert git(wt, "log", "-1", "--format=%s") == "blacklist.conf: CVE-2026-1 bsc#42"
+    _, _, outcomes = run_backport(world, [world["b"]], [])
+    assert outcomes[0].result == "already" and "blacklisted" in outcomes[0].detail
+
+    # The same change under another hash becomes an Alt-commit of A's patch.
+    _, ui, outcomes = run_backport(world, [world["a2"]], ["u"])
+    assert outcomes[0].result == "alt-commit"
+    assert f"Git-commit: {world['a']}\nAlt-commit: {world['a2']}\n" in \
+        (wt / "patches.suse" / "foo-fix-line-10.patch").read_text()
+    assert git(wt, "status", "--porcelain") == ""
+    assert git(world["origin"], "show-ref") == origin_heads
+
+
+def test_keep_leaves_worktree_and_blocks_next_run(world):
+    porter, _, outcomes = run_backport(world, [world["b"], world["a"]], ["k"])
+    assert [o.result for o in outcomes] == ["kept"]  # stops after keeping
+    wt = porter.worktree
+    assert "series.conf" in git(wt, "status", "--porcelain")
+    with pytest.raises(backport.BackportError, match="uncommitted changes"):
+        run_backport(world, [world["a"]], [])
+
+
+def test_assume_yes_and_base_kernel(world):
+    _, ui, outcomes = run_backport(world, ["v6.12", world["a"], world["b"], "nope"], [], assume_yes=True)
+    assert [o.result for o in outcomes] == ["already", "committed", "skipped", "failed"]
+    assert outcomes[0].detail == "part of v6.12"
+    assert ui.questions == []
+
+
+def test_rebases_a_branch_that_fell_behind(world):
+    porter, _, _ = run_backport(world, [world["a"]], ["y"])
+    origin = world["origin"]
+    commit_file(origin, "README", "news\n", "upstream moved on")
+    git(porter.cfg.path, "fetch", "-q", "origin")
+    porter, ui, _ = run_backport(world, [world["a"]], [])
+    assert any("1 commits behind" in line for line in ui.lines)
+    wt = porter.worktree
+    assert git(wt, "log", "-2", "--format=%s").splitlines() == [
+        "foo: fix line 10 (from scripts/log).", "upstream moved on"]
+
+
+def test_rapid_report_puts_our_patch_first_and_caps():
+    out = "\n".join([
+        "Applying 3 patches using 24 threads...",
+        "File x is read-only; trying to patch anyway",
+        "Patch patches.suse/other.patch FAILED",
+        "  File a.c FAILED",
+        "Patch patches.suse/ours.patch FAILED",
+        "  File b.c FAILED",
+        "    Hunk #1: FAILED \t@@ -1 +1 @@",
+        "",
+        "[ Tree: /x ]",
+    ])
+    assert backport.rapid_report(out, "patches.suse/ours.patch") == [
+        "Patch patches.suse/ours.patch FAILED", "  File b.c FAILED", "    Hunk #1: FAILED \t@@ -1 +1 @@", "",
+        "Patch patches.suse/other.patch FAILED", "  File a.c FAILED",
+    ]
+    long = "Patch p FAILED\n" + "\n".join(f"  line {i}" for i in range(300))
+    report = backport.rapid_report(long, "p")
+    assert len(report) == backport.REPORT_LINES + 1 and report[-1].startswith("… 181 more lines")
+
+
+# Missing prerequisites and the model-assisted path
+
+def test_prerequisites_first(world):
+    porter, ui, outcomes = run_backport(world, [world["b"]], ["p", "y", "y"])
+    assert [o.result for o in outcomes] == ["prerequisites", "committed", "committed"]
+    assert [o.sha for o in outcomes] == [world["b"], world["p"], world["b"]]
+    assert git(porter.worktree, "log", "-2", "--format=%s").splitlines() == [
+        "bar: fix line 5 (from scripts/log).", "bar: modernize line 5 (from scripts/log)."]
+
+
+class FakeOllama:
+    """Scripted /api/chat replies; records what was sent."""
+
+    def __init__(self, replies, capabilities=("completion", "tools", "thinking")):
+        self.replies = list(replies)
+        self.requests = []
+        self.capabilities = list(capabilities)
+
+    def __call__(self, request):
+        body = json.loads(request.content)
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json={"model_info": {"qwen35.context_length": 4096},
+                                             "capabilities": self.capabilities})
+        self.requests.append(body)
+        return httpx.Response(200, json={"message": self.replies.pop(0)})
+
+    @staticmethod
+    def call(tool, **args):
+        return {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": tool, "arguments": args}}]}
+
+
+def ai_porter(world, replies, answers, **cfg):
+    fake = FakeOllama(replies)
+    ollama = OllamaConfig(model="test-model", compile_check=False, tool_budget=3, attempts=2, **cfg)
+    ui = FakeUi(answers)
+    porter = backport.Backporter(world["cfg"], "SL-16.0", ui, refs="CVE-2026-1 bsc#42", fetch=False,
+                                 ollama=ollama, transport=httpx.MockTransport(fake))
+    return porter, ui, fake
+
+
+def test_ai_adapts_a_failing_patch(world):
+    wrong = {"file": "drivers/bar.c", "old": "bar line number 5\n", "new": "x\n", "why": "guess"}
+    right = {"file": "drivers/bar.c", "old": OLD5, "new": "bar line number 5 fixed\n",
+             "why": "SUSE still has the old line 5"}
+    replies = [
+        FakeOllama.call("read_lines", tree="suse", file="drivers/bar.c", start=1, end=8),
+        FakeOllama.call("propose_edits", edits=[wrong], note="first try"),
+        FakeOllama.call("propose_edits", edits=[right], note="keep the old line 5 wording"),
+    ]
+    porter, ui, fake = ai_porter(world, replies, ["i", "v", "c"])
+    outcomes = asyncio.run(porter.backport([world["b"]]))
+    assert [o.result for o in outcomes] == ["adapted"]
+    assert ui.questions[0][1][:2] == ["p", "i"]
+
+    # What the model was told and given.
+    first = fake.requests[0]
+    assert first["model"] == "test-model" and first["options"]["num_ctx"] == 4096 and first["think"] == "low"
+    assert {t["function"]["name"] for t in first["tools"]} >= {"get_function", "history", "propose_edits"}
+    brief = first["messages"][1]["content"]
+    assert "bar: fix line 5" in brief and "hunk #1" in brief and world["p"][:12] in brief
+    lookup = fake.requests[1]["messages"][-1]
+    assert lookup["role"] == "tool" and "bar line five, the old way" in lookup["content"]
+    rejected = fake.requests[2]["messages"][-1]["content"]
+    assert rejected.startswith("Rejected:") and "occurs 0 times" in rejected
+
+    wt = porter.worktree
+    patch = (wt / "patches.suse" / "bar-fix-line-5.patch").read_text()
+    assert f"Git-commit: {world['b']}" in patch
+    assert "[me: keep the old line 5 wording]\nAcked-by: Me <me@suse.de>\n---\n" in patch
+    assert "-bar line five, the old way\n+bar line number 5 fixed\n" in patch
+    assert git(wt, "status", "--porcelain") == "" and "bar: fix line 5" in git(wt, "log", "-1", "--format=%s")
+    assert any(line.startswith("VIEW") for line in ui.lines)
+
+
+def test_ai_gives_up_then_skip(world):
+    porter, ui, _ = ai_porter(world, [FakeOllama.call("give_up", reason="needs the new locking first")], ["i", "s"])
+    outcomes = asyncio.run(porter.backport([world["b"]]))
+    assert [o.result for o in outcomes] == ["skipped"]
+    assert any("gave up: needs the new locking first" in line for line in ui.lines)
+    assert git(porter.worktree, "status", "--porcelain") == ""
+
+
+def test_ai_budget_limits_the_tools(world):
+    lookups = [FakeOllama.call("find_symbol", tree="suse", name="bar") for _ in range(3)]
+    porter, ui, fake = ai_porter(world, [*lookups, FakeOllama.call("give_up", reason="enough")], ["i", "s"])
+    asyncio.run(porter.backport([world["b"]]))
+    assert len(fake.requests[2]["tools"]) == len(backport_ai.TOOLS)
+    assert {t["function"]["name"] for t in fake.requests[3]["tools"]} == {"propose_edits", "give_up"}
+
+
+def test_code_tools(world, tmp_path):
+    linux = Path(world["cfg"].linux_git)
+    base = tmp_path / "base"
+    (base / "drivers").mkdir(parents=True)
+    (base / "drivers" / "foo.c").write_text("int foo(void)\n{\n\treturn bar(1);\n}\n\nstatic int bar(int x)\n{\n"
+                                            "\treturn x;\n}\n")
+    (base / "drivers" / "bar.c").write_text("unused\n")
+    work = tmp_path / "work"
+    (work / "b" / "drivers").mkdir(parents=True)
+    (work / "b" / "drivers" / "bar.c").write_text("overlay version\n")
+    ws = backport_ai.Workspace(base, work, linux, world["b"], "6.12", Path(world["cfg"].repo),
+                               [backport_ai.FilePatch("drivers/bar.c", "")], {})
+    tools = backport_ai.CodeTools(ws, backported={world["p"]}, blacklisted=set())
+
+    def call(tool, **args):
+        return asyncio.run(tools.call(tool, args))
+
+    fn = call("get_function", tree="suse", file="drivers/foo.c", name="bar")
+    assert "static int bar(int x)" in fn and "return x;" in fn and "int foo" not in fn
+    assert "overlay version" in call("read_lines", tree="suse", file="drivers/bar.c", start=1, end=5)
+    hits = call("find_symbol", tree="suse", name="bar")
+    assert "drivers/foo.c" in hits and "unused" not in hits
+    assert "bar line number 5" in call("read_lines", tree="upstream_before", file="drivers/bar.c", start=5, end=5)
+    history = call("history", file="drivers/bar.c")
+    assert world["p"][:12] in history and "[backported]" in history
+    assert "[NOT in the SUSE tree]" in call("show_commit", sha=world["a"][:12])
+    assert call("read_lines", tree="suse", file="../etc/passwd", start=1, end=2).startswith("error: bad path")
+    assert call("nonsense").startswith("error: no tool")
+
+
+def test_patch_helpers():
+    text = ("From x\nSubject: s\n\nbody\nAcked-by: Me <m>\n---\n f | 1 +\n\n"
+            "diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n"
+            "@@ -9 +9 @@\n-y\n+z\n-- \n2.56.0\n")
+    header, files = backport_ai.split_patch(text)
+    assert header.startswith("From x") and files[0].path == "f" and len(files[0].hunks) == 2
+    assert backport_ai.hunk_expected_lines(files[0].hunks[0]) == ["a", "b"]
+    rapid = ["Patch p FAILED", "  File f FAILED", "    Hunk #1: OK with offset 2", "    Hunk #2: FAILED \t@@"]
+    plain = ["checking file f", "Hunk #1 succeeded at 3.", "Hunk #2 FAILED at 9."]
+    assert backport_ai.failed_hunks(rapid) == backport_ai.failed_hunks(plain) == {"f": {2}}
+
+
+def test_ai_checks_model_capabilities(world):
+    porter, ui, fake = ai_porter(world, [FakeOllama.call("give_up", reason="x")], ["i", "s"])
+    fake.capabilities = ["completion", "tools"]  # e.g. qwen3-coder: no thinking
+    asyncio.run(porter.backport([world["b"]]))
+    assert fake.requests[0]["think"] is False
+    assert any("no thinking" in line for line in ui.lines)
+
+    porter, ui, fake = ai_porter(world, [], ["i", "s"])
+    fake.capabilities = ["completion"]
+    asyncio.run(porter.backport([world["b"]]))
+    assert fake.requests == []
+    assert any("doesn't support tool calls" in line for line in ui.lines)
+
+
+def test_edits_sent_as_a_json_string(world):
+    right = {"file": "drivers/bar.c", "old": OLD5, "new": "bar line number 5 fixed\n", "why": "w"}
+    # The second one has raw tabs inside its strings, as qwen3-coder sends them.
+    raw_tabs = json.dumps([right]).replace("\\t", "\t")
+    replies = [FakeOllama.call("propose_edits", edits="not json", note="n"),
+               FakeOllama.call("propose_edits", edits=raw_tabs, note="n")]
+    porter, ui, fake = ai_porter(world, replies, ["i", "c"])
+    outcomes = asyncio.run(porter.backport([world["b"]]))
+    assert [o.result for o in outcomes] == ["adapted"]
+    assert "isn't valid JSON" in fake.requests[1]["messages"][-1]["content"]
+    transcript = json.loads((porter.scratch / "assistant" / "transcript.json").read_text())
+    assert transcript[0]["role"] == "system" and transcript[-1]["role"] == "assistant"
+
+
+def test_normalize_edits():
+    raw = '[{"file": "f.c", "old": "\tint x;\\n", "new": "\tlong x;\\n", "why": "w"}]'  # a raw tab inside
+    edits, problem = backport_ai.normalize_edits(raw)
+    assert problem == "" and edits[0]["old"] == "\tint x;\n"
+    assert backport_ai.normalize_edits({"file": "f.c"})[0] == [{"file": "f.c"}]
+    assert "isn't valid JSON" in backport_ai.normalize_edits("[{oops")[1]
+    assert backport_ai.normalize_edits([])[1] == "'edits' is empty"
+    assert "array" in backport_ai.normalize_edits(["text"])[1]

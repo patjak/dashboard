@@ -78,11 +78,12 @@ class CheckResult:
     bug: str = ""
     summary: str = ""  # "ACTION NEEDED!", "NO ACTION NEEDED: …"
     needed: dict[str, str] = field(default_factory=dict)  # branch -> "needed" | "maybe"
+    commits: dict[str, str] = field(default_factory=dict)  # branch -> upstream sha to backport
     pending: set[str] = field(default_factory=set)  # branches with a pending PR
     backported: set[str] = field(default_factory=set)
 
 
-ACTION_RE = re.compile(r"^(\S+): MANUAL: (might need )?backport\b")
+ACTION_RE = re.compile(r"^(\S+): MANUAL: (might need )?backport\b(?: of)?\s*([0-9a-f]{7,40}\b)?")
 PENDING_RE = re.compile(r"^\s+WW pending PR through origin/users/[^/]+/(.+)/for-next\b")
 BACKPORTED_RE = re.compile(r"^\s+origin/(\S+) patches\.\S+")
 HEADER_RE = re.compile(r"^Security fix for (CVE-\S+)(?: bsc#(\d+))?(?: with CVSS ([\d.]+))?")
@@ -97,6 +98,8 @@ def parse_check(output: str) -> CheckResult:
             result.bug, result.cvss = m.group(2) or "", m.group(3) or ""
         elif m := ACTION_RE.match(line):
             result.needed[m.group(1)] = "maybe" if m.group(2) else "needed"
+            if m.group(3):
+                result.commits[m.group(1)] = m.group(3)
         elif m := PENDING_RE.match(line):
             result.pending.add(m.group(1))
         elif line.startswith(("ACTION NEEDED", "NO ACTION NEEDED")):

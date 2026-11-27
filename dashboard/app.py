@@ -15,10 +15,13 @@ from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.widgets import DataTable, Footer, Header, Static, TabbedContent, TabPane
 
-from dashboard import legacy, report
+from dashboard import backport, legacy, report
 from dashboard.config import CONFIG_PATH, DATA_DIR, Config, load_config
 from dashboard.models import TOPIC_STATUSES, Item, JournalEntry, Topic, report_label
-from dashboard.screens import ConfirmScreen, JournalScreen, NoteScreen, PeriodScreen, ReportScreen, TopicScreen
+from dashboard.screens import (
+    BackportDialog, BackportScreen, ConfirmScreen, JournalScreen, NoteScreen, PeriodScreen, ReportScreen,
+    SettingsScreen, TopicScreen,
+)
 from dashboard.sources import SourceError, bugzilla, jira, kernel, obs
 from dashboard.store import Store
 
@@ -36,9 +39,9 @@ JOURNAL_WEEKS = 5  # how far back the Journal tab reaches
 RATING_STYLES = {"GREEN": "bold green", "YELLOW": "bold yellow", "RED": "bold red"}
 
 DISABLED_HINTS = {
-    "bugzilla": "Set email under [bugzilla] (the API key is read from ~/.bugzillarc).",
-    "jira": "Set a personal access token under [jira], or export JIRA_TOKEN.",
-    "obs": "Set user under [obs], or configure osc.",
+    "bugzilla": "Press S and set your email and API key (or keep the key in ~/.bugzillarc).",
+    "jira": "Press S and set a Jira personal access token (or export JIRA_TOKEN).",
+    "obs": "Press S and set your OBS user, or configure osc.",
 }
 
 
@@ -90,6 +93,8 @@ class Dashboard(App):
         Binding("x", "delete", "Delete"),
         Binding("y", "yank", "Copy URL", show=False),
         Binding("c", "check_cves", "Check CVEs"),
+        Binding("b", "backport", "Backport"),
+        Binding("S", "settings", "Settings"),
         Binding("1", "tab('overview')", "Overview", show=False),
         Binding("2", "tab('bugzilla')", "Bugzilla", show=False),
         Binding("3", "tab('jira')", "Jira", show=False),
@@ -593,6 +598,35 @@ class Dashboard(App):
     def action_report(self) -> None:
         self.open_report(report.parse_period("last"))
 
+    def action_backport(self) -> None:
+        """Backport dialog, pre-filled from check-kernel-fix when a CVE is selected."""
+        if not (self.config.kernel.path / ".git").exists():
+            self.notify(f"No kernel-source checkout at {self.config.kernel.path}; press S to set it",
+                        severity="warning")
+            return
+        selected = self.selected()
+        plan = None
+        if isinstance(selected, Item) and selected.kind == "cve":
+            row = self.store.cve(selected.id) or {}
+            plan = backport.plan_from_check(selected.id, row.get("output", ""))
+
+        def start(request: dict | None) -> None:
+            if request:
+                self.push_screen(BackportScreen(self.config, request))
+
+        self.push_screen(BackportDialog(plan, self.config.kernel.branch_suffix), start)
+
+    def action_settings(self) -> None:
+        def saved(changed: bool | None) -> None:
+            if not changed:
+                return
+            self.config = load_config(self.config.path)
+            self.notify(f"Saved {self.config.path}")
+            self.populate_all()
+            self.action_refresh()
+
+        self.push_screen(SettingsScreen(self.config.path), saved)
+
     def action_report_period(self) -> None:
         self.push_screen(PeriodScreen(), lambda period: period and self.open_report(period))
 
@@ -627,6 +661,67 @@ def run_report(config: Config, store: Store, args: argparse.Namespace) -> int:
     path.write_text(text)
     print(path)
     return 0
+
+
+async def cve_plan(config: Config, store: Store, cve: str) -> backport.CvePlan:
+    """The CVE's per-branch commits from the cached check-kernel-fix run (running it if needed)."""
+    row = store.cve(cve)
+    output = row["output"] if row else ""
+    if not output:
+        print(f"Running check-kernel-fix {cve}…", file=sys.stderr)
+        output = await kernel.check_kernel_fix(config.kernel, cve)
+    return backport.plan_from_check(cve, output)
+
+
+def run_backport(config: Config, store: Store, args: argparse.Namespace) -> int:
+    ui = backport.ConsoleUi()
+    if not config.kernel.path.joinpath(".git").exists():
+        print(f"No kernel-source checkout at {config.kernel.path}; set [kernel] repo", file=sys.stderr)
+        return 2
+
+    async def go() -> int:
+        refs, commits, branch = args.refs, list(args.commits), args.branch
+        if args.cve:
+            plan = await cve_plan(config, store, args.cve)
+            refs = refs or plan.refs
+            if not branch:
+                if not plan.commits:
+                    ui.log(f"check-kernel-fix lists no branch that needs {args.cve}: "
+                           f"{plan.check.summary or 'no result'}", "yellow")
+                    return 1
+                choices = [(str(i), f"{b} ({plan.check.needed.get(b, '')} {sha[:12]})")
+                           for i, (b, sha) in enumerate(sorted(plan.commits.items()), 1)]
+                key = await ui.ask(f"Which branch for {args.cve}?", choices + [("q", "quit")], "1")
+                if key == "q":
+                    return 1
+                branch = sorted(plan.commits)[int(key) - 1]
+            if not commits:
+                if branch not in plan.commits:
+                    ui.log(f"check-kernel-fix names no commit for {branch}; give the hashes", "red")
+                    return 1
+                commits = [plan.commits[branch]]
+        if not branch or not commits:
+            ui.log("Give --branch and commit hashes, or --cve", "red")
+            return 2
+        porter = backport.Backporter(config.kernel, branch, ui, refs or "git-fixes", args.mainline,
+                                     args.yes, fetch=not args.no_fetch, ollama=config.ollama)
+        try:
+            outcomes = await porter.backport(commits)
+            ui.log("")
+            for o in outcomes:
+                ui.log(f"{o.result:12} {o.sha[:12]} {o.subject}")
+            for line in await porter.summary():
+                ui.log(line, "bold")
+        except backport.BackportError as exc:
+            ui.log(str(exc), "bold red")
+            return 1
+        return 0 if all(o.result != "failed" for o in outcomes) else 1
+
+    try:
+        return asyncio.run(go())
+    except (KeyboardInterrupt, EOFError):
+        print("\nInterrupted. Check the worktree for a half-done patch.", file=sys.stderr)
+        return 130
 
 
 def run_import(config: Config, store: Store, args: argparse.Namespace) -> int:
@@ -673,6 +768,14 @@ def main() -> None:
     rep.add_argument("--ai", action="store_true", help="let the Ollama model write the item descriptions")
     rep.add_argument("--save", action="store_true", help="write the report .txt instead of printing it")
     rep.add_argument("--force", action="store_true", help="with --save, overwrite an existing report")
+    bp = commands.add_parser("backport", help="backport upstream commits to a kernel-source branch (never pushes)")
+    bp.add_argument("commits", nargs="*", help="upstream commit hashes (default with --cve: from check-kernel-fix)")
+    bp.add_argument("--branch", "-b", help="target branch, e.g. SL-16.0; work goes to <branch><suffix>")
+    bp.add_argument("--cve", help="take the commit and References from this CVE")
+    bp.add_argument("--refs", default="", help='References tag, e.g. "CVE-2026-1 bsc#2" (default: git-fixes)')
+    bp.add_argument("--mainline", default="", help="Patch-mainline value when the commit isn't in a tag yet")
+    bp.add_argument("--yes", "-y", action="store_true", help="commit what applies, skip what doesn't, no questions")
+    bp.add_argument("--no-fetch", action="store_true", help="skip git fetch origin")
     imp = commands.add_parser("import-legacy", help="import the old dashboard's ~/.dashboard.xml (read only)")
     imp.add_argument("--xml", type=Path, default=Path.home() / ".dashboard.xml", help="old storage file")
     imp.add_argument("--dry-run", action="store_true", help="show what would be imported without writing")
@@ -684,6 +787,8 @@ def main() -> None:
     try:
         if args.command == "report":
             sys.exit(run_report(config, store, args))
+        if args.command == "backport":
+            sys.exit(run_backport(config, store, args))
         if args.command == "import-legacy":
             sys.exit(run_import(config, store, args))
         Dashboard(config, store).run()

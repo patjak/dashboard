@@ -26,6 +26,7 @@ def test_parse_check():
     r = kernel.parse_check(PUSHED_OUTPUT)
     assert (r.bug, r.cvss, r.summary) == ("1278209", "3.3", "ACTION NEEDED!")
     assert r.needed == {"SL-16.1": "needed", "SLE15-SP7": "maybe"}
+    assert r.commits == {"SL-16.1": "6e87001fe19f251e2ae14373bc76554358a13df2", "SLE15-SP7": "6e87001fe19f"}
     assert r.pending == {"SL-16.1"}
     assert r.backported == {"fixes/linux-6.4", "SUSE-2024"}
 
@@ -100,7 +101,7 @@ def make_repos(tmp_path: Path) -> Path:
         "SL-16.1: MANUAL: backport abc (Fixes: v6.12)\\n"
         "\\tWW pending PR through origin/users/me/SL-16.1/for-next\\nACTION NEEDED!\\n' ;;\n"
         "CVE-2026-3333) printf 'Security fix for CVE-2026-3333 bsc#3 with CVSS 7.0\\n"
-        "SLE15-SP7: MANUAL: backport def (Fixes: v6.4)\\nACTION NEEDED!\\n' ;;\n"
+        "SLE15-SP7: MANUAL: backport 960c4a8069bfd352c48cc88592618f1ebe24c69e (Fixes: v6.4)\\nACTION NEEDED!\\n' ;;\n"
         "*) echo 'NO ACTION NEEDED: All relevant branches contain the fix!' ;;\n"
         "esac\n"
     )

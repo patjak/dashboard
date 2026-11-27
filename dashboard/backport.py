@@ -1,0 +1,742 @@
+"""Backport upstream commits into a kernel-source branch, like ``b2tf suse-fixes``.
+
+Everything is local: commits go to ``<branch><suffix>`` (e.g. SL-16.0-cves)
+in a dedicated git worktree, so the main checkout is never touched, and
+nothing is ever pushed. Per commit:
+
+1. skip it when it is already backported (Git-commit/Alt-commit/No-fix tag),
+   blacklisted, or part of the base kernel version;
+2. format-patch it from the upstream clone and add the SUSE tags
+   (Git-commit, Patch-mainline, References, Acked-by);
+3. insert it into series.conf with scripts/git_sort/series_insert;
+4. check that it applies: sequence everything before it, dry-run the patch
+   itself (exact hunk results), then sequence the whole series to catch
+   later patches that would need a refresh;
+5. let the user decide, then commit with scripts/log, blacklist it, use an
+   Alt-commit when an identical patch is already there, or leave it in the
+   worktree for fixing by hand.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import getpass
+import os
+import re
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+from dashboard.config import KernelConfig, OllamaConfig
+from dashboard.sources import SourceError
+from dashboard.sources.kernel import GIT_ENV, CheckResult, parse_check
+
+BLACKLIST_REASONS = ("comment fixes", "documentation fixes", "not applicable", "config disabled",
+                     "Will be unblacklisted by DRM backport")
+
+
+class BackportError(SourceError):
+    """Setting up the branch failed; nothing was backported."""
+
+
+class Ui(Protocol):
+    def log(self, text: str, style: str = "") -> None: ...
+
+    async def ask(self, question: str, choices: list[tuple[str, str]], default: str) -> str:
+        """Return the key of the chosen (key, label) pair."""
+        ...
+
+    async def text(self, question: str) -> str: ...
+
+    async def view(self, title: str, text: str) -> None: ...
+
+
+@dataclass
+class Outcome:
+    sha: str
+    subject: str
+    result: str  # committed, alt-commit, blacklisted, kept, skipped, already, failed
+    detail: str = ""
+
+
+@dataclass
+class ApplyCheck:
+    applies: bool  # the whole series applies with the new patch
+    own_ok: bool  # the new patch itself applies on top of what comes before it
+    report: list[str] = field(default_factory=list)
+
+
+async def run(cwd: Path, *args: str, timeout: float = 600) -> tuple[int, str]:
+    """Run a command; return (exit code, stdout + stderr)."""
+    proc = await asyncio.create_subprocess_exec(
+        *args, cwd=cwd, env={**os.environ, **GIT_ENV}, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return 124, f"{args[0]} timed out after {timeout:.0f}s"
+    return proc.returncode, out.decode(errors="replace")
+
+
+async def must(cwd: Path, *args: str, timeout: float = 600) -> str:
+    code, out = await run(cwd, *args, timeout=timeout)
+    if code != 0:
+        last = out.strip().splitlines()[-1] if out.strip() else f"exit {code}"
+        raise BackportError(f"{' '.join(args[:3])}: {last}")
+    return out
+
+
+# Patch text
+
+def add_tags(patch: str, tags: list[str], signature: str = "") -> str:
+    """Insert ``tags`` after the Subject header block and Acked-by before the first '---'."""
+    lines = patch.split("\n")
+    try:
+        i = next(n for n, line in enumerate(lines) if line.startswith("Subject: "))
+    except StopIteration:
+        raise ValueError("patch has no Subject: header") from None
+    while i + 1 < len(lines) and lines[i + 1].strip():  # continuation lines and other headers
+        i += 1
+    lines[i + 1:i + 1] = tags
+    text = "\n".join(lines)
+    if signature:
+        head, sep, rest = text.partition("\n---\n")
+        if sep:
+            text = f"{head}\nAcked-by: {signature}{sep}{rest}"
+    return text
+
+
+def strip_diff(diff: str) -> str:
+    """Normalize a diff for comparing two commits: drop index lines and hunk line numbers."""
+    out = []
+    for line in diff.splitlines():
+        if line.startswith("index "):
+            continue
+        if line.startswith("@@ "):
+            line = line.split(" @@", 1)[-1]
+        out.append(line)
+    return "\n".join(out)
+
+
+def mainline_from_describe(described: str) -> str:
+    """"v7.3-rc1~12^2^2~6" -> "v7.3-rc1"."""
+    return re.split(r"[~^]", described.strip(), maxsplit=1)[0]
+
+
+REPORT_LINES = 120
+
+
+def rapid_report(output: str, patch: str) -> list[str]:
+    """The FAILED blocks from rapidquilt's output, ours first, capped for the log."""
+    lines = [line for line in output.splitlines() if "is read-only; trying to patch anyway" not in line]
+    blocks: list[list[str]] = []
+    for line in lines:
+        if line.startswith("Patch ") and line.rstrip().endswith("FAILED"):
+            blocks.append([line])
+        elif blocks and (line.startswith((" ", "\t")) or not line.strip()):
+            blocks[-1].append(line)
+        elif blocks and line.startswith("[ "):
+            break
+    blocks.sort(key=lambda b: patch not in b[0])
+    report = [line for block in blocks for line in block]
+    while report and not report[-1].strip():
+        report.pop()
+    if len(report) > REPORT_LINES:
+        report = report[:REPORT_LINES] + [f"… {len(report) - REPORT_LINES} more lines in rapidquilt.log"]
+    return report
+
+
+def scratch_root(cfg: KernelConfig) -> Path:
+    """scratch_dir with {user} filled in (the SUSE login, else the local one)."""
+    return Path(cfg.scratch_dir.format(user=cfg.user or getpass.getuser())).expanduser()
+
+
+def safe_name(branch: str) -> str:
+    return branch.replace("/", "_")
+
+
+# Commits from a CVE
+
+@dataclass
+class CvePlan:
+    cve: str
+    refs: str  # "CVE-… bsc#…"
+    commits: dict[str, str]  # branch -> sha, from check-kernel-fix
+    check: CheckResult
+
+
+def plan_from_check(cve: str, output: str) -> CvePlan:
+    check = parse_check(output)
+    refs = cve + (f" bsc#{check.bug}" if check.bug else "")
+    return CvePlan(cve, refs, dict(check.commits), check)
+
+
+# The backport run
+
+class Backporter:
+    def __init__(self, cfg: KernelConfig, branch: str, ui: Ui, refs: str = "git-fixes",
+                 mainline: str = "", assume_yes: bool = False, fetch: bool = True,
+                 ollama: OllamaConfig | None = None, transport=None):
+        self.cfg = cfg
+        self.branch = branch
+        self.ui = ui
+        self.refs = refs
+        self.mainline = mainline
+        self.assume_yes = assume_yes
+        self.fetch = fetch
+        self.work_branch = f"{branch}{cfg.branch_suffix}"
+        self.linux = cfg.linux_path
+        self.worktree: Path | None = None
+        self.scratch = scratch_root(cfg) / safe_name(self.work_branch)
+        self.signature = cfg.signature
+        self.ollama = ollama  # the backport assistant, when a model is configured
+        self.transport = transport  # for tests: a fake Ollama
+        self._known: tuple[set[str], set[str]] | None = None
+
+    @property
+    def cve(self) -> str:
+        return next((r for r in self.refs.split() if r.startswith("CVE-")), "")
+
+    # Setup
+
+    async def prepare(self) -> Path:
+        repo = self.cfg.path
+        if not (repo / ".git").exists():
+            raise BackportError(f"{repo} is not a kernel-source checkout")
+        if not (self.linux / ".git").exists() and not (self.linux / "HEAD").exists():
+            raise BackportError(f"No upstream Linux clone at {self.linux or '(unset)'}: set linux_git or $LINUX_GIT")
+        if not self.signature:
+            name = (await run(repo, "git", "config", "user.name"))[1].strip()
+            email = (await run(repo, "git", "config", "user.email"))[1].strip()
+            self.signature = f"{name} <{email}>" if name and email else ""
+        if self.fetch:
+            self.ui.log("git fetch origin…", "dim")
+            code, out = await run(repo, "git", "fetch", "--quiet", "origin", timeout=900)
+            if code != 0:
+                self.ui.log(f"fetch failed, using refs from the last fetch: {out.strip()[-200:]}", "yellow")
+        origin = f"origin/{self.branch}"
+        if (await run(repo, "git", "rev-parse", "--verify", "--quiet", f"refs/remotes/{origin}"))[0] != 0:
+            raise BackportError(f"{origin} does not exist")
+
+        self.worktree = await self.find_or_create_worktree(repo, origin)
+        status = await must(self.worktree, "git", "status", "--porcelain", "--untracked-files=normal")
+        if status.strip():
+            raise BackportError(
+                f"{self.worktree} has uncommitted changes (a patch kept for fixing by hand?). "
+                "Commit or clean them first:\n" + status.rstrip()
+            )
+        behind = int((await must(self.worktree, "git", "rev-list", "--count", f"HEAD..{origin}")).strip())
+        if behind:
+            self.ui.log(f"{self.work_branch} is {behind} commits behind {origin}; rebasing…", "dim")
+            code, out = await run(self.worktree, "git", "rebase", origin)
+            if code != 0:
+                await run(self.worktree, "git", "rebase", "--abort")
+                raise BackportError(f"Rebasing {self.work_branch} onto {origin} failed (aborted):\n{out[-800:]}")
+        ahead = int((await must(self.worktree, "git", "rev-list", "--count", f"{origin}..HEAD")).strip())
+        self.ui.log(f"Working in {self.worktree} on {self.work_branch} "
+                    f"({ahead} commits ahead of {origin})", "dim")
+        return self.worktree
+
+    async def find_or_create_worktree(self, repo: Path, origin: str) -> Path:
+        listing = await must(repo, "git", "worktree", "list", "--porcelain")
+        path = None
+        for block in listing.split("\n\n"):
+            fields_ = dict(line.split(" ", 1) for line in block.splitlines() if " " in line)
+            if fields_.get("branch") == f"refs/heads/{self.work_branch}":
+                path = Path(fields_["worktree"])
+        if path:
+            return path
+        if (await run(repo, "git", "rev-parse", "--verify", "--quiet", f"refs/heads/{self.work_branch}"))[0] != 0:
+            self.ui.log(f"Creating {self.work_branch} from {origin}", "dim")
+            await must(repo, "git", "branch", "--no-track", self.work_branch, origin)
+        path = Path(self.cfg.worktree_dir).expanduser() / safe_name(self.work_branch)
+        if path.exists():
+            raise BackportError(f"{path} exists but is not the worktree of {self.work_branch}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.ui.log(f"Creating worktree {path}", "dim")
+        await must(repo, "git", "worktree", "add", "--quiet", str(path), self.work_branch)
+        return path
+
+    # Per-commit checks
+
+    async def resolve(self, ref: str) -> tuple[str, str]:
+        code, out = await run(self.linux, "git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        if code != 0:
+            raise ValueError(f"{ref} is not a commit in {self.linux}")
+        sha = out.strip()
+        subject = (await must(self.linux, "git", "log", "-1", "--format=%s", sha)).strip()
+        return sha, subject
+
+    async def already_backported(self, sha: str) -> list[str]:
+        code, out = await run(self.worktree, "git", "grep", "-l", "-i", "-E",
+                              rf"^(Git-commit|Alt-commit|No-fix): *{sha}", "--", "patches.*")
+        return out.split() if code == 0 else []
+
+    def blacklisted(self, sha: str) -> str:
+        path = self.worktree / "blacklist.conf"
+        for line in path.read_text().splitlines() if path.exists() else []:
+            if line.startswith(sha):
+                return line
+        return ""
+
+    def kernel_version(self) -> str:
+        text = (self.worktree / "rpm" / "config.sh").read_text()
+        m = re.search(r"^SRCVERSION=(\S+)", text, re.M)
+        return m.group(1) if m else ""
+
+    async def in_base_kernel(self, sha: str) -> bool:
+        version = self.kernel_version()
+        if not version:
+            return False
+        code, _ = await run(self.linux, "git", "merge-base", "--is-ancestor", sha, f"v{version}")
+        return code == 0
+
+    async def mainline_tag(self, sha: str) -> str:
+        if self.mainline:
+            return self.mainline
+        # Mainline releases only: a clone with stable tags (v6.12.3) must not give those.
+        code, out = await run(self.linux, "git", "describe", "--contains", "--match", "v[0-9]*",
+                              "--exclude", "v[0-9]*.[0-9]*.[0-9]*", sha)
+        return mainline_from_describe(out) if code == 0 and out.strip() else ""
+
+    async def make_patch(self, sha: str, mainline: str) -> str:
+        """Write the tagged patch into patches.suse/ and return its name there."""
+        tmp = self.scratch / "format-patch"
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        out = await must(self.linux, "git", "format-patch", "--no-renames", "--keep-subject", "-1", "-o", str(tmp), sha)
+        produced = Path(out.strip().splitlines()[-1])
+        name = re.sub(r"^\d{4}-", "", produced.name)
+        unique, n = name, 1
+        while (self.worktree / "patches.suse" / unique).exists():
+            unique, n = f"{n:04d}-{name}", n + 1
+        tags = [f"Git-commit: {sha}", f"Patch-mainline: {mainline}", f"References: {self.refs}"]
+        (self.worktree / "patches.suse" / unique).write_text(add_tags(produced.read_text(), tags, self.signature))
+        shutil.rmtree(tmp, ignore_errors=True)
+        return unique
+
+    async def undo(self, name: str) -> None:
+        (self.worktree / "patches.suse" / name).unlink(missing_ok=True)
+        await run(self.worktree, "git", "restore", "series.conf")
+
+    async def sequence(self, stop_before: str = "", rapid: bool = False,
+                       into: Path | None = None) -> tuple[int, str, Path | None]:
+        """Run sequence-patch (--rapid or --fast) into the scratch dir (or ``into``); returns (code, output, tree)."""
+        into = into or self.scratch
+        into.mkdir(parents=True, exist_ok=True)
+        # Keep the unpacked vanilla tree (*.orig) between runs; it takes the longest to create.
+        for old in into.glob("linux-*"):
+            if old.is_dir() and not old.name.endswith(".orig"):
+                shutil.rmtree(old, ignore_errors=True)
+        args = ["./scripts/sequence-patch", "--rapid" if rapid else "--fast", f"--dir={into}"]
+        if stop_before:
+            args.append(stop_before)
+        code, out = await run(self.worktree, *args, timeout=1800)
+        m = re.search(r"^\[ Tree: (\S+) \]", out, re.M)
+        return code, out, Path(m.group(1)) if m else None
+
+    async def check_applies(self, name: str) -> ApplyCheck:
+        self.ui.log("  checking it applies…", "dim")
+        if self.cfg.rapid and shutil.which("rapidquilt"):
+            return await self.check_applies_rapid(name)
+        return await self.check_applies_fast(name)
+
+    async def check_applies_rapid(self, name: str) -> ApplyCheck:
+        """One rapidquilt run over the whole series; it names failing patches and explains each hunk."""
+        patch = f"patches.suse/{name}"
+        code, out, _ = await self.sequence(rapid=True)
+        (self.scratch / "rapidquilt.log").write_text(out)
+        if code == 0:
+            return ApplyCheck(True, True)
+        report = rapid_report(out, patch)
+        failed = re.findall(r"^Patch (\S+) FAILED", out, re.M)
+        if patch in failed:
+            return ApplyCheck(False, False, report)
+        if failed:
+            return ApplyCheck(False, True, ["The patch applies, but a later patch then fails (needs a refresh):",
+                                            *report])
+        return ApplyCheck(False, False, ["sequence-patch failed:", *out.splitlines()[-8:]])
+
+    async def check_applies_fast(self, name: str) -> ApplyCheck:
+        """Without rapidquilt: sequence up to the patch, dry-run it with patch(1), then sequence everything."""
+        patch = f"patches.suse/{name}"
+        code, out, tree = await self.sequence(stop_before=patch)
+        if code != 0 or tree is None:
+            return ApplyCheck(False, False, ["The series doesn't apply even without this patch:", *out.splitlines()[-5:]])
+        # --force: never treat the patch as reversed, so an already applied one shows as FAILED.
+        code, out = await run(tree, "patch", "-p1", "--dry-run", "--force", "-i", str(self.worktree / patch))
+        hunks = [line for line in out.splitlines() if "FAILED" in line or "succeeded" in line
+                 or line.startswith(("checking file", "Reversed"))]
+        if code != 0:
+            return ApplyCheck(False, False, hunks or out.splitlines()[-5:])
+        code, out, tree = await self.sequence()
+        if code == 0:
+            return ApplyCheck(True, True, hunks)
+        # The new patch is fine but something after it no longer applies.
+        m = re.search(r"^Logfile: (\S+)", out, re.M)
+        log = Path(m.group(1)) if m else None
+        failed = []
+        if log and log.exists():
+            failed = [line for line in log.read_text(errors="replace").splitlines() if "FAILED" in line]
+        return ApplyCheck(False, True, ["The patch applies, but a later patch then fails (needs a refresh):",
+                                        *(failed or out.splitlines()[-5:])])
+
+    async def find_alt_commit(self, sha: str, subject: str) -> tuple[str, str] | None:
+        """An existing patch with the same subject and identical diff: (its file, its Git-commit)."""
+        # git grep can't match whole lines, so find candidates and check the line here.
+        code, out = await run(self.worktree, "git", "grep", "-l", "-F", "-e", f"Subject: {subject}", "--", "patches.suse")
+        if code != 0:
+            return None
+        wanted = {f"Subject: {subject}", f"Subject: [PATCH] {subject}"}
+        ours = strip_diff((await run(self.linux, "git", "diff", f"{sha}~1", sha))[1])
+        for path in out.split():
+            text = (self.worktree / path).read_text(errors="replace")
+            if not wanted.intersection(text.splitlines()):
+                continue
+            m = re.search(r"^Git-commit: *([0-9a-f]{40})", text, re.M)
+            if not m or m.group(1) == sha:
+                continue
+            code, theirs = await run(self.linux, "git", "diff", f"{m.group(1)}~1", m.group(1))
+            if code == 0 and strip_diff(theirs) == ours:
+                return path, m.group(1)
+        return None
+
+    # Actions
+
+    async def commit_patch(self, name: str) -> None:
+        await must(self.worktree, "git", "add", f"patches.suse/{name}")
+        await must(self.worktree, "./scripts/log", "--no-edit")
+
+    async def blacklist(self, sha: str, subject: str) -> str:
+        if self.assume_yes:
+            reason = "not applicable"
+        else:
+            choices = [(str(i), r) for i, r in enumerate(BLACKLIST_REASONS, 1)] + [("o", "other…")]
+            key = await self.ui.ask(f"Blacklist reason for {sha[:12]}", choices, "3")
+            reason = (await self.ui.text("Reason:")).strip() if key == "o" else BLACKLIST_REASONS[int(key) - 1]
+        reason = f"{self.cve} {reason}".strip() if self.refs != "git-fixes" else reason
+        path = self.worktree / "blacklist.conf"
+        text = path.read_text()
+        if text and not text.endswith("\n"):
+            text += "\n"
+        path.write_text(f"{text}{sha} # {reason}\n")
+        await must(self.worktree, "git", "commit", "-q", "-m", f"blacklist.conf: {self.refs}", "--", "blacklist.conf")
+        return reason
+
+    async def use_alt_commit(self, path: str, sha: str) -> None:
+        file = self.worktree / path
+        text = file.read_text()
+        file.write_text(re.sub(r"^(Git-commit: *[0-9a-f]{40})$", rf"\1\nAlt-commit: {sha}", text, count=1, flags=re.M))
+        refs = f" ({self.refs})" if self.refs else ""
+        await must(self.worktree, "git", "add", path)
+        await must(self.worktree, "git", "commit", "-q", "-m", f"Refresh {path}{refs}\n\nAlt-commit", "--", path)
+
+    async def view(self, sha: str, name: str = "") -> None:
+        text = (await run(self.linux, "git", "show", "--stat", "-p", sha))[1]
+        if name:
+            text = f"=== patches.suse/{name} (as it would be committed)\n" \
+                   f"{(self.worktree / 'patches.suse' / name).read_text(errors='replace')}\n\n=== upstream\n{text}"
+        await self.ui.view(f"{sha[:12]}", text)
+
+    # Driving it
+
+    async def backport(self, refs_or_shas: list[str]) -> list[Outcome]:
+        if self.worktree is None:
+            await self.prepare()
+        outcomes: list[Outcome] = []
+        queue = list(refs_or_shas)
+        done = 0
+        while queue:
+            ref = queue.pop(0)
+            done += 1
+            self.ui.log(f"\n({done}/{done + len(queue)}) {ref}", "bold")
+            outcome = await self.one(ref)
+            outcomes.append(outcome)
+            style = {"committed": "bold green", "alt-commit": "bold green", "blacklisted": "yellow",
+                     "kept": "bold yellow", "failed": "bold red", "adapted": "bold green"}.get(outcome.result, "dim")
+            self.ui.log(f"  → {outcome.result}{f': {outcome.detail}' if outcome.detail else ''}", style)
+            if outcome.result == "prerequisites":
+                # Them first (oldest first), then this commit again.
+                queue[:0] = [*outcome.detail.split(), outcome.sha]
+                self._known = None
+            elif outcome.result in ("committed", "adapted", "blacklisted", "alt-commit"):
+                self._known = None
+            if outcome.result in ("kept", "aborted"):
+                if queue:
+                    self.ui.log(f"  Stopping here; {len(queue)} commit(s) not processed.", "yellow")
+                break
+        return outcomes
+
+    async def one(self, ref: str) -> Outcome:
+        try:
+            sha, subject = await self.resolve(ref)
+        except ValueError as exc:
+            return Outcome(ref, "", "failed", str(exc))
+        self.ui.log(f"  {sha[:12]} {subject}")
+        if files := await self.already_backported(sha):
+            return Outcome(sha, subject, "already", f"in {files[0]}")
+        if line := self.blacklisted(sha):
+            return Outcome(sha, subject, "already", f"blacklisted: {line}")
+        if await self.in_base_kernel(sha):
+            return Outcome(sha, subject, "already", f"part of v{self.kernel_version()}")
+        mainline = await self.mainline_tag(sha)
+        if not mainline:
+            return Outcome(sha, subject, "failed", "not in any mainline tag yet; give the Patch-mainline value")
+
+        name = await self.make_patch(sha, mainline)
+        code, out = await run(self.worktree, "./scripts/git_sort/series_insert", f"patches.suse/{name}")
+        if code != 0:
+            await self.undo(name)
+            return Outcome(sha, subject, "failed", f"series_insert: {out.strip()[-300:]}")
+
+        check = await self.check_applies(name)
+        for line in check.report:
+            self.ui.log(f"    {line}", "green" if check.applies else "red" if "FAILED" in line else "")
+
+        if check.applies:
+            self.ui.log("  The patch applies without changes.", "green")
+            choices = [("y", "backport"), ("v", "view"), ("b", "blacklist"), ("s", "skip"), ("a", "abort")]
+            default = "y"
+        else:
+            if not check.own_ok and (alt := await self.find_alt_commit(sha, subject)):
+                path, other = alt
+                self.ui.log(f"  {path} has the identical change from {other[:12]}.", "green")
+                key = "u" if self.assume_yes else await self.ui.ask(
+                    "Add it as Alt-commit to that patch?", [("u", "use Alt-commit"), ("s", "skip")], "u")
+                await self.undo(name)
+                if key == "u":
+                    await self.use_alt_commit(path, sha)
+                    return Outcome(sha, subject, "alt-commit", path)
+                return Outcome(sha, subject, "skipped")
+            choices = [("k", "keep for fixing by hand"), ("v", "view"), ("b", "blacklist"), ("s", "skip"),
+                       ("a", "abort")]
+            default = "k"
+            helper = None
+            if not check.own_ok and not self.assume_yes:
+                helper = await self.helper_for(name, sha, check.report)
+                if helper and helper["missing"]:
+                    choices.insert(0, ("p", "backport prerequisites first"))
+                    default = "p"
+                if helper and self.ollama and self.ollama.assistant_model:
+                    choices.insert(1 if helper["missing"] else 0, ("i", "AI adapt"))
+
+        while True:
+            if self.assume_yes:
+                key = "y" if check.applies else "s"
+            else:
+                key = await self.ui.ask(f"{sha[:12]} {subject}", choices, default)
+            if key == "v":
+                await self.view(sha, name)
+                continue
+            if key == "i":
+                outcome = await self.ai_adapt(helper, name, sha, subject)
+                if outcome:
+                    return outcome
+                continue  # discarded or gave up: back to the menu
+            break
+
+        if key == "p":
+            await self.undo(name)
+            shas = [p.sha for p in helper["missing"]]
+            return Outcome(sha, subject, "prerequisites", " ".join(shas))
+
+        if key == "y":
+            try:
+                await self.commit_patch(name)
+            except BackportError as exc:
+                return Outcome(sha, subject, "kept", f"commit failed, left in the worktree: {exc}")
+            return Outcome(sha, subject, "committed", f"patches.suse/{name}")
+        if key == "k":
+            return Outcome(sha, subject, "kept",
+                           f"patches.suse/{name} is in series.conf in {self.worktree}; fix it, then commit "
+                           "with ./scripts/log")
+        await self.undo(name)
+        if key == "b":
+            reason = await self.blacklist(sha, subject)
+            return Outcome(sha, subject, "blacklisted", reason)
+        if key == "a":
+            return Outcome(sha, subject, "aborted")
+        return Outcome(sha, subject, "skipped", "" if check.applies else "doesn't apply")
+
+    # The assistant for patches that don't apply
+
+    async def known_commits(self) -> tuple[set[str], set[str]]:
+        """(backported, blacklisted) upstream shas of the work branch."""
+        if self._known is None:
+            _, out = await run(self.worktree, "git", "grep", "-h", "-i", "-E", "^(Git-commit|Alt-commit|No-fix):",
+                               "--", "patches.*")
+            backported = {m.group(1) for m in re.finditer(r"([0-9a-f]{40})", out)}
+            text = (self.worktree / "blacklist.conf").read_text(errors="replace")
+            blacklisted = set(re.findall(r"^([0-9a-f]{40})", text, re.M))
+            self._known = (backported, blacklisted)
+        return self._known
+
+    async def helper_for(self, name: str, sha: str, report: list[str]) -> dict | None:
+        """Build the before-tree and the workspace, and look for missing prerequisites."""
+        from dashboard import backport_ai  # imported here: backport_ai uses this module's run()
+
+        patch = f"patches.suse/{name}"
+        rapid = self.cfg.rapid and bool(shutil.which("rapidquilt"))
+        self.ui.log("  looking for missing prerequisites…", "dim")
+        code, out, tree = await self.sequence(stop_before=patch, rapid=rapid, into=self.scratch / "before")
+        if code != 0 or tree is None:
+            self.ui.log("  (couldn't build the tree before this patch)", "yellow")
+            return None
+        text = (self.worktree / patch).read_text(errors="replace")
+        ws = await backport_ai.prepare_workspace(tree, self.scratch / "assistant", self.linux, sha,
+                                                 self.kernel_version(), self.worktree, text, report)
+        backported, blacklisted = await self.known_commits()
+        prerequisites = await backport_ai.find_prerequisites(ws, backported, blacklisted)
+        for p in prerequisites:
+            style = "yellow" if p.status == "missing" else "dim"
+            self.ui.log(f"    prerequisite? {p.sha[:12]} [{p.status}] {p.subject}", style)
+        if not prerequisites:
+            self.ui.log("    no missing prerequisite found for the failed hunks", "dim")
+        return {"ws": ws, "original": text, "prerequisites": prerequisites,
+                "missing": [p for p in prerequisites if p.status == "missing"]}
+
+    async def ai_adapt(self, helper: dict, name: str, sha: str, subject: str, hint: str = "") -> Outcome | None:
+        """Let the model adapt the failed hunks; None when the user discards or the model gives up."""
+        from dashboard import backport_ai
+
+        ws, original = helper["ws"], helper["original"]
+        b0 = ws.work / "b0"
+        if not b0.exists():
+            shutil.copytree(ws.b, b0)
+        patch_path = self.worktree / "patches.suse" / name
+        message = (await run(self.linux, "git", "log", "-1", "--format=%b", sha))[1]
+        backported, blacklisted = await self.known_commits()
+        tools = backport_ai.CodeTools(ws, backported, blacklisted)
+        user = self.cfg.user or getpass.getuser()
+        state: dict = {}
+
+        async def check(proposal) -> list[str]:
+            shutil.rmtree(ws.b, ignore_errors=True)
+            shutil.copytree(b0, ws.b)
+            problems = backport_ai.apply_edits(ws, proposal.edits)
+            if problems:
+                return problems
+            text = await backport_ai.build_patch(ws, original, proposal.note, user)
+            patch_path.write_text(text)
+            result = await self.check_applies(name)
+            if not result.applies:
+                return ["The adapted patch still doesn't apply:", *result.report[:60]]
+            if self.ollama.compile_check:
+                ok, errors = await self.compile_check(ws)
+                if not ok:
+                    return ["It applies but doesn't compile:", *errors]
+            state["text"] = text
+            return []
+
+        while True:
+            self.ui.log(f"  asking {self.ollama.assistant_model} to adapt it (this can take a while)…", "bold")
+            session = backport_ai.Session(self.ollama, tools, self.ui.log, self.transport,
+                                          transcript=ws.work / "transcript.json")
+            first = backport_ai.brief(ws, subject, message, helper["prerequisites"], hint)
+            try:
+                result = await session.run(first, check)
+            except RuntimeError as exc:
+                result = str(exc)
+            except Exception as exc:  # a bug or odd model output must not end the whole run
+                result = f"internal error {type(exc).__name__}: {exc} (transcript: {ws.work / 'transcript.json'})"
+            if isinstance(result, str):
+                patch_path.write_text(original)
+                self.ui.log(f"  The assistant gave up: {result}", "yellow")
+                return None
+            self.ui.log("  Adapted patch applies" + (" and compiles." if self.ollama.compile_check else "."),
+                        "bold green")
+            self.ui.log(f"    note: {result.note}")
+            for e in result.edits:
+                self.ui.log(f"    {e.get('file')}: {e.get('why', '')}")
+            _, diff = await run(ws.work, "diff", "-u", str(ws.work / "upstream.patch"), str(patch_path))
+            choices = [("c", "commit"), ("v", "view"), ("e", "edit by hand"), ("r", "retry with a hint"),
+                       ("d", "discard")]
+            while True:
+                key = await self.ui.ask("Use the adapted patch?", choices, "v")
+                if key != "v":
+                    break
+                await self.ui.view(f"{sha[:12]} adapted",
+                                   f"=== change against the upstream patch\n{diff}\n\n=== adapted patch\n"
+                                   f"{patch_path.read_text(errors='replace')}")
+            if key == "c":
+                try:
+                    await self.commit_patch(name)
+                except BackportError as exc:
+                    return Outcome(sha, subject, "kept", f"commit failed, left in the worktree: {exc}")
+                return Outcome(sha, subject, "adapted", f"patches.suse/{name}: {result.note}")
+            if key == "e":
+                return Outcome(sha, subject, "kept",
+                               f"adapted patches.suse/{name} is in {self.worktree}; review, fix and commit it "
+                               "with ./scripts/log")
+            if key == "r":
+                hint = (await self.ui.text("Hint for the next try:")).strip()
+                continue
+            patch_path.write_text(original)
+            return None
+
+    async def compile_check(self, ws) -> tuple[bool, list[str]]:
+        """Build the patch's .c files in the fully sequenced tree; (ok, error lines)."""
+        objects = [f.path[:-2] + ".o" for f in ws.files if f.path.endswith(".c") and (ws.b / f.path).exists()]
+        if not objects:
+            return True, []
+        trees = [t for t in self.scratch.glob("linux-*") if t.is_dir() and not t.name.endswith(".orig")]
+        if not trees:
+            return False, ["no sequenced tree to build in"]
+        tree, build = trees[0], self.scratch / "build"
+        build.mkdir(exist_ok=True)
+        # Kbuild wants a clean source tree when building with O=.
+        if (tree / ".config").exists():
+            shutil.move(tree / ".config", build / ".config")
+        self.ui.log(f"    compiling {', '.join(objects)} (the first build takes a few minutes)…", "dim")
+        code, out = await run(tree, "make", f"O={build}", "olddefconfig", timeout=900)
+        if code == 0:
+            code, out = await run(tree, "make", f"O={build}", f"-j{os.cpu_count() or 4}", *objects, timeout=3600)
+        if code == 0:
+            return True, []
+        if "No rule to make target" in out:
+            self.ui.log("    (not built in this configuration; skipping the compile check)", "yellow")
+            return True, []
+        errors = [line for line in out.splitlines() if "error:" in line or "warning:" in line or "Error " in line]
+        return False, (errors or out.splitlines()[-20:])[:40]
+
+    async def summary(self) -> list[str]:
+        origin = f"origin/{self.branch}"
+        ahead = int((await must(self.worktree, "git", "rev-list", "--count", f"{origin}..HEAD")).strip())
+        lines = [f"{self.work_branch} is {ahead} commits ahead of {origin}. Nothing was pushed."]
+        if ahead:
+            lines.append("To submit, push it yourself, e.g.:")
+            lines.append(f"  git -C {self.cfg.path} push origin "
+                         f"{self.work_branch}:users/{self.cfg.user}/{self.branch}/for-next")
+        return lines
+
+
+class ConsoleUi:
+    """Terminal prompts for `dashboard backport`."""
+
+    def __init__(self):
+        from rich.console import Console
+
+        self.console = Console(highlight=False)
+
+    def log(self, text: str, style: str = "") -> None:
+        self.console.print(text, style=style or None, markup=False)
+
+    async def ask(self, question: str, choices: list[tuple[str, str]], default: str) -> str:
+        keys = {k for k, _ in choices}
+        prompt = ", ".join(f"({k}) {label}" for k, label in choices)
+        while True:
+            answer = (await asyncio.to_thread(input, f"{question}\n  {prompt} [{default}]: ")).strip().lower()
+            answer = answer or default
+            if answer in keys:
+                return answer
+
+    async def text(self, question: str) -> str:
+        return await asyncio.to_thread(input, f"{question} ")
+
+    async def view(self, title: str, text: str) -> None:
+        import pydoc
+
+        await asyncio.to_thread(pydoc.pager, text)

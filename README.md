@@ -107,6 +107,74 @@ repo = "~/suse/kernel/kernel-source"
 # user = "pjakobsson"   # default: local part of the repo's git user.email
 ```
 
+## Backporting
+
+`b` (on a CVE row it is pre-filled from `check-kernel-fix`) or
+`dashboard backport` backports upstream commits to a kernel-source branch the
+way `b2tf suse-fixes` does. **It never pushes**; it ends by printing the push
+command for you to run.
+
+```sh
+dashboard backport --cve CVE-2026-74419                 # asks which needed branch
+dashboard backport -b SL-16.0 --refs "CVE-… bsc#…" 960c4a8069bf [more hashes]
+```
+
+- Work goes to the local branch `<branch>-cves` in its own git worktree
+  (`worktree_dir`). It is created from `origin/<branch>`, or rebased onto it
+  when it fell behind. Your own checkout is never touched. The run refuses
+  to start if the worktree has uncommitted changes.
+- Per commit:
+  1. Skipped when already backported (`Git-commit`/`Alt-commit`/`No-fix`),
+     blacklisted, or part of the base kernel.
+  2. Otherwise format-patched from the upstream clone (`linux_git`, default
+     `$LINUX_GIT`), tagged with `Git-commit`, `Patch-mainline` (first mainline
+     tag, never a stable one), `References` and `Acked-by`, and inserted with
+     `series_insert`.
+  3. Checked in `scratch_dir` (default `/dev/shm/{user}`, i.e. RAM rather
+     than disk) with `sequence-patch --rapid`: one run over the whole series,
+     naming the failing patch with per-hunk hints. Without rapidquilt (or with
+     `rapid = false`) it falls back to `--fast`: sequence up to the patch,
+     dry-run it with patch(1), then sequence the whole series.
+- Then you choose:
+  - **backport**: commit with `scripts/log`.
+  - **blacklist**: commit a `blacklist.conf` entry with a reason.
+  - **Alt-commit**: offered when a patch with the same subject and identical
+    diff is already there.
+  - **keep**: leave the patch in the worktree to fix by hand, and stop.
+  - **skip** or **abort**.
+- `--yes` commits what applies and skips the rest.
+
+### When a patch doesn't apply
+
+The failure menu has two extra helpers:
+
+- **(p) backport prerequisites first.** For every failed hunk, the helper
+  looks up which upstream commits since the base kernel added the lines the
+  hunk expects but the SUSE tree lacks (`git log -S` in the Linux clone, no AI).
+  Missing ones are listed. This choice queues them, oldest first, before the
+  failing commit.
+- **(i) AI adapt.** A model on Ollama (`[ollama] backport_model`, default
+  `model`) adapts the failed hunks.
+  - **No whole files.** Instead of being sent whole files, it uses read-only
+    lookup tools on three trees (`suse`, `upstream_before`, `upstream_fix`):
+    `get_function`, `find_symbol`, `read_lines`, `get_definition`, `history`
+    (upstream commits that changed a file or function since the base kernel,
+    marked backported or not), `show_commit` and `suse_patches_for`.
+    `tool_budget` limits the lookups.
+  - **Edits, not diffs.** It answers with exact old/new text edits. The
+    dashboard applies them, rebuilds the patch with `diff -u` and adds the
+    model's note as `[user: …]` above `Acked-by`.
+  - **Checked.** The rebuilt patch is checked with sequence-patch and, with
+    `compile_check`, by building the touched objects. Problems go back to the
+    model, for up to `attempts` tries.
+  - **Reviewed.** You see the result and the change against the upstream
+    patch, then commit, edit by hand, retry with a hint, or discard.
+    Nothing is committed without you.
+
+`num_ctx = 0` uses the model's full context window. It is one value for all
+requests because Ollama reloads the model when it changes. On a machine
+without a big GPU, expect minutes per model reply (`backport_timeout`).
+
 ## Install & run
 
 ```sh
@@ -118,7 +186,12 @@ or, without installing: `python3 -m dashboard`.
 
 ## Configuration
 
-On first run a commented config is written to `~/.config/dashboard/config.toml`.
+Press `S` for the settings screen. It has a tab per service with every
+option, notes on where empty values come from (e.g. the key in `~/.bugzillarc`),
+and a **Test** button that tries the values you entered. Testing doesn't save
+them. `ctrl+s` saves to `~/.config/dashboard/config.toml` (mode 600, since it
+can hold keys and tokens) and reloads. Only values that differ from the default
+are written. The file can also be edited by hand.
 
 | Source   | Needs                                                                 |
 |----------|-----------------------------------------------------------------------|
@@ -153,6 +226,8 @@ so the dashboard shows data immediately and works offline.
 | w / W | last week's report / report for a chosen period |
 | s     | cycle topic status (open → active → done) |
 | c     | check CVEs now (fetch + check-kernel-fix) |
+| b     | backport (pre-filled on a CVE row)       |
+| S     | settings                                 |
 | x     | delete topic or journal entry            |
 | q     | quit                                     |
 
