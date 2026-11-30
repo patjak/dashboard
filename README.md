@@ -227,7 +227,12 @@ The failure menu has two extra helpers:
 
     The files are read-only copies, so editing them changes nothing. Without a
     viewer, a built-in two-column view shows both files, line next to line.
-  - **Questions.** When the session ends, whether with an adapted patch or by
+  - **Description.** When the session ends, the assistant is always asked
+    to describe what it did, in its own conversation: per file, what it
+    adapted and why, what it dropped, and what to check before committing.
+    If it gave up, it describes what it tried and what blocked it. The
+    description goes into the backport log.
+  - **Questions.** After that, whether with an adapted patch or after
     giving up, an "Ask about this backport" line appears at the bottom of the
     backport log, right under what the AI wrote. The answers appear in the log
     above it. The model answers in the same conversation, so it remembers what

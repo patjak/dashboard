@@ -733,6 +733,8 @@ def test_questions_after_an_adapted_backport(world):
     right = {"file": "drivers/bar.c", "old": OLD5, "new": "bar line number 5 fixed\n", "why": "w"}
     replies = [
         FakeOllama.call("propose_edits", edits=[right], note="kept the old wording"),
+        # Always asked first: what it did.
+        {"role": "assistant", "content": "drivers/bar.c: edited the old line 5, SUSE lacks P."},
         # First question: it looks something up, then answers.
         FakeOllama.call("read_lines", tree="upstream_before", file="drivers/bar.c", start=4, end=6),
         {"role": "assistant", "content": "Upstream renamed line 5 in P; SUSE lacks P,\nso I edited the old line."},
@@ -744,8 +746,12 @@ def test_questions_after_an_adapted_backport(world):
     outcomes = asyncio.run(porter.backport([world["b"]]))
     assert [o.result for o in outcomes] == ["adapted"]
     assert "q" in ui.questions[-1][1]
-    asked = fake.requests[1]["messages"]
-    assert asked[-2]["role"] == "tool" and asked[-2]["content"].startswith("Accepted")
+    described = fake.requests[1]["messages"]
+    assert described[-2]["role"] == "tool" and described[-2]["content"].startswith("Accepted")
+    assert described[-1]["role"] == "user" and "Describe what you did" in described[-1]["content"]
+    assert "  drivers/bar.c: edited the old line 5, SUSE lacks P." in ui.lines
+    assert ui.lines.index("  What the assistant did:") < ui.lines.index("  you: Why did you change line 5?")
+    asked = fake.requests[2]["messages"]
     assert asked[-1]["role"] == "user" and "Why did you change line 5?" in asked[-1]["content"]
     assert {t["function"]["name"] for t in fake.requests[1]["tools"]}.isdisjoint({"propose_edits", "give_up"})
     assert "  Upstream renamed line 5 in P; SUSE lacks P," in ui.lines and "  so I edited the old line." in ui.lines
@@ -755,11 +761,14 @@ def test_questions_after_an_adapted_backport(world):
 
 def test_questions_after_giving_up(world):
     replies = [FakeOllama.call("give_up", reason="needs P first"),
+               {"role": "assistant", "content": "Tried line 5; it only exists after P."},
                {"role": "assistant", "content": "P renames line 5, which the fix builds on."}]
     porter, ui, fake = ai_porter(world, replies, ["i", "What does P change?", "", "s"])
     asyncio.run(porter.backport([world["b"]]))
-    assert "  P renames line 5, which the fix builds on." in ui.lines
     assert fake.requests[1]["messages"][-2] == {"role": "tool", "content": "Noted.", "tool_name": "give_up"}
+    assert "why you gave up" in fake.requests[1]["messages"][-1]["content"]
+    assert "  Tried line 5; it only exists after P." in ui.lines
+    assert "  P renames line 5, which the fix builds on." in ui.lines
 
 
 

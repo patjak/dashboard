@@ -898,6 +898,7 @@ class Backporter:
                 patch_path.write_text(original)
                 self.ui.log(f"  The assistant gave up: {result}", "yellow")
                 if len(session.messages) > 2:  # it got as far as working on it
+                    await self.describe(session, gave_up=True)
                     await self.ask_about(session)
                 return None
             self.ui.log("  Adapted patch applies" + (" and compiles." if self.ollama.compile_check else "."),
@@ -916,6 +917,7 @@ class Backporter:
                 for file, n, function, reason in dropped:
                     self.ui.log(f"    {file} #{n}{f' ({function})' if function else ''}: {reason}", "yellow")
             _, diff = await run(ws.work, "diff", "-u", str(ws.work / "upstream.patch"), str(patch_path))
+            await self.describe(session)
             await self.ask_about(session)
             choices = [("c", "commit"), ("v", "view"), ("s", "side by side"), ("q", "ask about it"),
                        ("e", "edit by hand"), ("r", "retry with a hint"), ("d", "discard")]
@@ -997,6 +999,26 @@ class Backporter:
             for target in (left, right):
                 target.chmod(0o444)  # read-only: editing these doesn't change the patch
             await self.ui.compare(f"{path}: {sides[0]} | {sides[1]}", left, right)
+
+    DESCRIBE = ("Describe what you did in this backport, for the engineer reviewing it: for each file, "
+                "which hunks you adapted, how and why the SUSE code needed it; which hunks you dropped and "
+                "why; and anything the engineer should check before committing. Be specific and concise.")
+    DESCRIBE_GAVE_UP = ("Describe what you tried in this backport and why you gave up: what you found in the "
+                        "SUSE code, what blocked the adaptation, and what doing it by hand would need "
+                        "(prerequisites, rewrites, or why the fix isn't needed). Be specific and concise.")
+
+    async def describe(self, session, gave_up: bool = False) -> None:
+        """Always have the assistant explain its work, in its own conversation, before questions."""
+        self.ui.log("  asking the assistant to describe what it did…", "dim")
+        try:
+            answer = await session.ask(self.DESCRIBE_GAVE_UP if gave_up else self.DESCRIBE)
+        except Exception as exc:  # a failing server shouldn't end the backport
+            self.ui.log(f"  (no description: {exc})", "yellow")
+            return
+        self.ui.log("")
+        self.ui.log("  What the assistant did:", "bold")
+        for line in answer.splitlines() or [""]:
+            self.ui.log(f"  {line}", "cyan")
 
     async def ask_about(self, session) -> None:
         """Questions about the backport, answered in the assistant's own conversation."""
