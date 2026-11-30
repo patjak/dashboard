@@ -966,7 +966,9 @@ class Backporter:
         root = self.scratch / "side-by-side"
         shutil.rmtree(root, ignore_errors=True)
         if view == "1":
-            pairs = [("patch", ws.work / "upstream.patch", patch_path)]
+            # The patch's own name (….patch): viewers pick their syntax highlighting by extension.
+            name = patch_path.name if patch_path.suffix in (".patch", ".diff") else f"{patch_path.name}.patch"
+            pairs = [(name, ws.work / "upstream.patch", patch_path)]
             sides = ("upstream", "adapted")
         else:
             pairs = [(f.path, None, None) for f in ws.files]

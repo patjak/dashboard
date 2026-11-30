@@ -739,7 +739,9 @@ class BackportScreen(Screen):
     BackportScreen #prompt-box {
         height: auto;
         display: none;
-        padding: 0 1;
+        margin-top: 1;
+        padding: 1 1 0 1;
+        border-top: solid $panel-lighten-2;
     }
     BackportScreen #prompt-box.active {
         display: block;

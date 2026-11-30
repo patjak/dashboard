@@ -876,7 +876,7 @@ def test_side_by_side_views(world):
     assert t2 == "drivers/bar.c: upstream-fix | suse-adapted"
     assert "bar line number 5 fixed" in l2 and "bar line number 5 fixed" in r2 and mode2 == 0o444
     # 1: the two patches
-    assert t1 == "patch: upstream | adapted" and "-bar line number 5\n" in l1 and f"-{OLD5}" in r1
+    assert t1.endswith(".patch: upstream | adapted") and "-bar line number 5\n" in l1 and f"-{OLD5}" in r1
     # 3: SUSE before | after
     assert t3 == "drivers/bar.c: suse-before | suse-after" and OLD5 in l3 and OLD5 not in r3
 
