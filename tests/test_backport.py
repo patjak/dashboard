@@ -189,6 +189,7 @@ class FakeUi:
         self.answers = list(answers)
         self.questions = []
         self.lines = []
+        self.compared = []
 
     def log(self, text, style=""):
         self.lines.append(text)
@@ -202,6 +203,9 @@ class FakeUi:
 
     async def view(self, title, text):
         self.lines.append(f"VIEW {title}")
+
+    async def compare(self, title, left, right):
+        self.compared.append((title, left.read_text(), right.read_text(), left.stat().st_mode & 0o777))
 
 
 def run_backport(world, shas, answers, **kw):
@@ -799,3 +803,39 @@ def test_hunk_in_a_missing_function_is_not_adapted(tmp_path):
                                [backport_ai.FilePatch("d/x.c", "", hunks)], {"d/x.c": {1, 2}})
     edit = {"file": "d/x.c", "old": "\tcommon();\n", "new": "\tcommon2();\n"}
     assert backport_ai.adapted_hunks(ws, [edit]) == {("d/x.c", 1)}
+
+
+
+def test_side_by_side_views(world):
+    right = {"file": "drivers/bar.c", "old": OLD5, "new": "bar line number 5 fixed\n", "why": "w"}
+    replies = [FakeOllama.call("propose_edits", edits=[right], note="n")]
+    answers = ["i", "", "s", "2", "s", "1", "s", "3", "s", "b", "c"]
+    porter, ui, _ = ai_porter(world, replies, answers)
+    outcomes = asyncio.run(porter.backport([world["b"]]))
+    assert [o.result for o in outcomes] == ["adapted"]
+    view_menu = next(q for q in ui.questions if q[0] == "Compare side by side")
+    assert view_menu[1] == ["2", "1", "3", "b"]  # "fix in both kernels" first
+    (t2, l2, r2, mode2), (t1, l1, r1, _), (t3, l3, r3, _) = ui.compared
+    # 2: upstream with the fix | SUSE with the adapted patch
+    assert t2 == "drivers/bar.c: upstream-fix | suse-adapted"
+    assert "bar line number 5 fixed" in l2 and "bar line number 5 fixed" in r2 and mode2 == 0o444
+    # 1: the two patches
+    assert t1 == "patch: upstream | adapted" and "-bar line number 5\n" in l1 and f"-{OLD5}" in r1
+    # 3: SUSE before | after
+    assert t3 == "drivers/bar.c: suse-before | suse-after" and OLD5 in l3 and OLD5 not in r3
+
+
+def test_diff_command_and_builtin_side_by_side(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    assert backport.diff_command("nvim -d -R {left} {right}", a, b) == ["nvim", "-d", "-R", str(a), str(b)]
+    assert backport.diff_command("diff -u", a, b) == ["diff", "-u", str(a), str(b)]
+    assert backport.diff_command("no-such-tool {left}", a, b) is None
+    assert backport.diff_command("", a, b) is None
+    left = "".join(f"line {i}\n" for i in range(1, 30))
+    right = left.replace("line 10\n", "line ten\n").replace("line 20\n", "")
+    text = backport.side_by_side_text(left, right, width=60)
+    rows = text.splitlines()
+    assert any("line 10" in r and " | " in r and "line ten" in r for r in rows)
+    assert any("line 20" in r and " < " in r for r in rows)
+    assert not any("line 1 " in r for r in rows)  # far from the changes: folded away
+    assert backport.side_by_side_text("x\n", "x\n") == "(the two sides are identical)"

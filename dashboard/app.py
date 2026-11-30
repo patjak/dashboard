@@ -112,6 +112,7 @@ class Dashboard(App):
         self.state: dict[str, str] = {}  # per-source status text for the subtitle
         self.cve_items: dict[str, Item] = {}
         self.cves_checked: datetime | None = None
+        self.cve_problems: list[str] = []  # from the last check, shown on the CVEs tab until the next one
 
     # Layout
 
@@ -228,13 +229,26 @@ class Dashboard(App):
             errors = await kernel.update(self.config.kernel, self.store, self.assigned_cves(), force, progress)
         except Exception as exc:  # git missing, repo gone, ...
             errors = [f"{type(exc).__name__}: {exc}"]
-            self.state["cves"] = "error"
-        else:
-            self.state["cves"] = short_time(datetime.now().astimezone().isoformat())
-        for error in errors:
-            self.notify(error, title="CVEs", severity="error", timeout=10)
+        self.cve_problems = errors
+        done = short_time(datetime.now().astimezone().isoformat())
+        self.state["cves"] = f"{done}, {len(errors)} problem{'s' if len(errors) > 1 else ''}" if errors else done
+        # Toasts are easy to miss; the full list stays on the CVEs tab.
+        for error in errors[:2]:
+            self.notify(error, title="CVE check", severity="error", timeout=30)
+        if len(errors) > 2:
+            self.notify(f"{len(errors) - 2} more problems; see the CVEs tab", title="CVE check",
+                        severity="error", timeout=30)
         self.populate_all()
         self.update_subtitle()
+
+    def cve_problem_text(self) -> Text | None:
+        if not self.cve_problems:
+            return None
+        text = Text(f"Last CVE check ({self.state.get('cves', '')}):\n", style="bold red")
+        for problem in self.cve_problems:
+            text.append(f"• {problem}\n", style="red")
+        text.append("\n")
+        return text
 
     def update_subtitle(self) -> None:
         parts = [f"{label} {self.state.get(name, '')}".strip() for name, (label, _) in SOURCES.items()]
@@ -430,15 +444,20 @@ class Dashboard(App):
                 text.append(f"{DISABLED_HINTS[tab]}\nConfig file: {self.config.path}")
                 widget.update(text)
             elif tab == "cves" and not self.config.kernel.enabled:
+                kern = self.config.kernel
                 text = Text("CVE tracking is not configured.\n", style="bold")
-                text.append(f"Set repo under [kernel] to a kernel-source checkout ({self.config.kernel.path} "
-                            f"was not found).\nConfig file: {self.config.path}")
+                if not (kern.path / ".git").exists():
+                    text.append(f"Press S and set the kernel-source checkout ({kern.path} isn't one).")
+                else:
+                    text.append("Press S and set your user (users/<user>/<branch>/for-next); the repo's git "
+                                "user.email didn't give one.")
+                text.append(f"\nConfig file: {self.config.path}")
                 widget.update(text)
             elif tab == "cves":
-                widget.update(
-                    "No CVEs tracked yet. They come from the open bugs assigned to you; "
-                    "press [b]c[/b] to check now (fetches kernel-source first)."
-                )
+                text = self.cve_problem_text() or Text()
+                text.append("No CVEs tracked yet. They come from the open bugs assigned to you; press c to "
+                            "check now (fetches kernel-source first).")
+                widget.update(text)
             elif tab == "topics":
                 widget.update("No topics yet. Press [b]n[/b] to create one.")
             elif tab == "journal":
@@ -488,6 +507,8 @@ class Dashboard(App):
             if note.strip():
                 text.append("\n\n✎ Note:\n", style="cyan")
                 text.append(note)
+        if tab == "cves" and (problems := self.cve_problem_text()):
+            text = problems + text
         widget.update(text)
 
     # Actions
@@ -669,12 +690,14 @@ async def cve_plan(config: Config, store: Store, cve: str) -> backport.CvePlan:
     output = row["output"] if row else ""
     if not output:
         print(f"Running check-kernel-fix {cve}…", file=sys.stderr)
-        output = await kernel.check_kernel_fix(config.kernel, cve)
+        output, problem = await kernel.check_kernel_fix(config.kernel, cve)
+        if problem:
+            print(problem, file=sys.stderr)
     return backport.plan_from_check(cve, output)
 
 
 def run_backport(config: Config, store: Store, args: argparse.Namespace) -> int:
-    ui = backport.ConsoleUi(config.kernel.viewer)
+    ui = backport.ConsoleUi(config.kernel.viewer, config.kernel.diff_viewer)
     if not config.kernel.path.joinpath(".git").exists():
         print(f"No kernel-source checkout at {config.kernel.path}; set [kernel] repo", file=sys.stderr)
         return 2

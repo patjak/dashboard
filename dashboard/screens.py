@@ -611,9 +611,10 @@ class BackportDialog(ModalScreen[dict | None]):
 class ScreenUi:
     """The Ui protocol of dashboard.backport: the log goes to the screen, questions are dialogs."""
 
-    def __init__(self, screen: Screen, viewer: str = ""):
+    def __init__(self, screen: Screen, viewer: str = "", diff_viewer: str = ""):
         self.screen = screen
         self.viewer = backport.viewer_command(viewer)
+        self.diff_viewer = diff_viewer
 
     def log(self, text: str, style: str = "") -> None:
         self.screen.query_one(RichLog).write(Text(text, style=style))
@@ -634,6 +635,19 @@ class ScreenUi:
                 shown = False
             if shown:
                 return
+        await self.screen.app.push_screen_wait(ViewScreen(title, text))
+
+    async def compare(self, title: str, left, right) -> None:
+        if argv := backport.diff_command(self.diff_viewer, left, right):
+            try:
+                with self.screen.app.suspend():
+                    shown = backport.run_command(argv)
+            except Exception:  # e.g. SuspendNotSupported when there is no real terminal
+                shown = False
+            if shown:
+                return
+        text = backport.side_by_side_text(left.read_text(errors="replace"), right.read_text(errors="replace"),
+                                          max(80, self.screen.app.size.width - 6))
         await self.screen.app.push_screen_wait(ViewScreen(title, text))
 
 
@@ -666,7 +680,7 @@ class BackportScreen(Screen):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.ui = ScreenUi(self, self.config.kernel.viewer)
+        self.ui = ScreenUi(self, self.config.kernel.viewer, self.config.kernel.diff_viewer)
         self.run_backport()
 
     @work(exclusive=True)

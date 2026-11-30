@@ -141,3 +141,24 @@ async def run_journal_and_weekly_report(app, store):
         await pilot.pause()
         assert app.screen.period == report.parse_period("last")
         assert "Bisected the regression" not in app.screen.editor.text
+
+
+def test_cve_problems_stay_on_the_cves_tab(dashboard, tmp_path):
+    app, store = dashboard
+    (tmp_path / ".git").mkdir()
+    app.config.kernel.repo, app.config.kernel.user = str(tmp_path), "me"
+
+    async def run():
+        async with app.run_test() as pilot:
+            await app.workers.wait_for_complete()
+            app.cve_problems = ["can't resolve the git server's name: is the VPN up? (ssh: …)"]
+            app.state["cves"] = "12:05, 1 problem"
+            await pilot.press("5")
+            await pilot.pause()
+            shown = str(app.query_one("#detail-text").render())
+            assert "Last CVE check (12:05, 1 problem):" in shown and "is the VPN up?" in shown
+            await pilot.press("1")
+            await pilot.pause()
+            assert "Last CVE check" not in str(app.query_one("#detail-text").render())
+
+    asyncio.run(run())

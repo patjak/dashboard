@@ -159,3 +159,34 @@ def test_update_end_to_end(tmp_path):
     b = {r["branch"]: r for r in store.cve_branches("CVE-2026-2222")}["SL-16.1"]
     assert (b["state"], b["merged_at"]) == ("merged", "2026-11-28T09:00:00+00:00")
     assert store.cve("CVE-2026-2222")["summary"] == "ACTION NEEDED!"  # cached, not re-run
+
+
+def test_fetch_problem_explains_the_cause():
+    dns = "ssh: Could not resolve hostname kerncvs.suse.de: Name or service not known\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n"
+    assert kernel.fetch_problem(dns, 128).startswith("can't resolve the git server's name: is the VPN up?")
+    assert "Name or service not known" in kernel.fetch_problem(dns, 128)  # the tool's own words follow
+    assert "ssh-agent" in kernel.fetch_problem("git@host: Permission denied (publickey).", 128)
+    assert "VPN" in kernel.fetch_problem("ssh: connect to host x port 22: Connection timed out", 255)
+    assert kernel.fetch_problem("", 124) == "git fetch origin timed out"
+    assert kernel.fetch_problem("something else", 1) == "git fetch origin failed (something else)"
+
+
+def test_failing_fetch_and_script_are_reported_and_keep_old_results(tmp_path):
+    clone = make_repos(tmp_path)
+    cfg = KernelConfig(repo=str(clone), user="me")
+    store = Store(":memory:")
+    cves = {"CVE-2026-2222": {"bug": "2", "title": "t"}}
+    assert asyncio.run(kernel.update(cfg, store, cves)) == []
+    good = store.cve("CVE-2026-2222")["output"]
+
+    # The server is gone and the script breaks.
+    git(clone, "remote", "set-url", "origin", str(tmp_path / "gone"))
+    (clone / "scripts" / "check-kernel-fix").write_text("#!/bin/sh\necho 'LINUX_GIT is not set' >&2\nexit 1\n")
+    errors = asyncio.run(kernel.update(cfg, store, cves, force=True))
+    assert len(errors) == 2
+    assert errors[0].startswith("git fetch origin failed (") and "Using the refs from the last" in errors[0]
+    assert errors[1] == ("check-kernel-fix CVE-2026-2222 failed (keeping the previous result): "
+                         "LINUX_GIT is not set")
+    assert store.cve("CVE-2026-2222")["output"] == good
+    # Branch states still come from the refs we have.
+    assert {r["branch"]: r["state"] for r in store.cve_branches("CVE-2026-2222")} == {"SL-16.1": "pushed"}

@@ -23,19 +23,38 @@ FAILED_CODES = {"failed", "unresolvable", "broken"}
 MAX_PARALLEL = 4
 
 
+OSC_TIMEOUT = 120  # seconds per call
+
+
+def osc_error(out: bytes, err: bytes, code: int) -> str:
+    """A readable message for a failed osc call."""
+    text = (out + b"\n" + err).decode(errors="replace")
+    if "Password required" in text or "EOFError" in text:
+        return ("OBS: osc needs your password (stored credentials expired?). "
+                "Run `osc api /about` in a terminal once, then refresh (r).")
+    lines = err.decode(errors="replace").strip().splitlines()
+    return f"OBS: {lines[-1] if lines else f'osc exited with {code}'}"
+
+
 async def osc_api(apiurl: str, path: str) -> ET.Element:
     if not shutil.which("osc"):
         raise SourceError("OBS: osc is not installed")
+    # start_new_session: no controlling terminal. When its stored credentials expire, osc asks
+    # for a password on /dev/tty (not stdin), which would silently eat the dashboard's keys.
     proc = await asyncio.create_subprocess_exec(
         "osc", "-A", apiurl, "api", path,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
-    out, err = await proc.communicate()
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), OSC_TIMEOUT)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise SourceError(f"OBS: osc didn't answer within {OSC_TIMEOUT}s") from None
     if proc.returncode != 0:
-        msg = err.decode(errors="replace").strip().splitlines()
-        raise SourceError(f"OBS: {msg[-1] if msg else f'osc exited with {proc.returncode}'}")
+        raise SourceError(osc_error(out, err, proc.returncode))
     return ET.fromstring(out)
 
 

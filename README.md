@@ -204,6 +204,16 @@ The failure menu has two extra helpers:
   - **Reviewed.** You see the result and the change against the upstream
     patch, then commit, edit by hand, retry with a hint, or discard.
     Nothing is committed without you.
+  - **Side by side.** In the review, `(s) side by side` compares the suggestion
+    with the original in `diff_viewer` (default `nvim -d -R {left} {right}`,
+    read-only). There are three views:
+    1. upstream patch | adapted patch;
+    2. upstream file with the fix | SUSE file with the adapted patch (the
+       default);
+    3. SUSE before | after.
+
+    The files are read-only copies, so editing them changes nothing. Without a
+    diff viewer, a built-in two-column view shows the changed regions.
   - **Questions.** When the session ends, whether with an adapted patch or by
     giving up, a prompt opens: "Ask about this backport". The model answers in
     the same conversation, so it remembers what it looked at, and it can look
@@ -239,6 +249,12 @@ are written. The file can also be edited by hand.
 | Ollama   | optional; a `model` for AI-written report text                        |
 | CVEs     | a kernel-source checkout (`[kernel] repo`) and Bugzilla               |
 | OBS      | a working `osc` setup; the user comes from `oscrc`                    |
+
+OBS goes through osc and its stored credentials. Background commands never get
+the terminal, so when osc's credentials expire (e.g. the kernel keyring backend)
+the OBS tab shows "osc needs your password" instead of osc silently waiting for
+a password and swallowing your keys. Run `osc api /about` once in a terminal,
+then refresh with `r`.
 
 For OBS, `projects = [...]` adds every package in those projects (e.g. projects
 where you are a project-level maintainer).

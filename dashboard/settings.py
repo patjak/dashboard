@@ -82,6 +82,8 @@ SECTIONS = (
                 "config/x86_64/default, before offering to commit it"),
         Setting("viewer", "Patch viewer", "Command the patch text is piped into, e.g. tig (syntax highlighting) "
                 "or less -R. Empty: the built-in viewer."),
+        Setting("diff_viewer", "Side-by-side viewer", "Compares an AI suggestion with the original. {left} and "
+                "{right} are the two files, e.g. nvim -d -R {left} {right}, vimdiff, meld. Empty: built-in."),
         Setting("alt_scan", "Let alt-lookup scan", "scripts/alt-commits/alt-lookup finds cherry-picks and "
                 "duplicates. On: it builds/refreshes its database when needed (~30 s). Off: --no-scan."),
     ), help="CVEs come from the open Bugzilla bugs assigned to you. The backport helper never pushes."),
@@ -293,12 +295,13 @@ async def test_obs(values: dict) -> str:
         raise TestFailed("No user set and none in oscrc")
     proc = await asyncio.create_subprocess_exec(
         "osc", "-A", cfg.apiurl, "api", f"/person/{user}", stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
     )
     out, err = await asyncio.wait_for(proc.communicate(), 60)
     if proc.returncode != 0:
-        lines = err.decode(errors="replace").strip().splitlines()
-        raise TestFailed(lines[-1] if lines else "osc failed")
+        from dashboard.sources.obs import osc_error
+
+        raise TestFailed(osc_error(out, err, proc.returncode).removeprefix("OBS: "))
     return f"osc works; {user} found on {cfg.apiurl}"
 
 
@@ -312,7 +315,7 @@ async def test_kernel(values: dict) -> str:
         raise TestFailed("No user set and no git user.email in the repo")
     proc = await asyncio.create_subprocess_exec(
         "git", "for-each-ref", "--format=%(refname)", f"refs/remotes/origin/users/{user}/", cwd=repo,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
     )
     out, _ = await proc.communicate()
     for_next = [r for r in out.decode().split() if r.endswith("/for-next")]

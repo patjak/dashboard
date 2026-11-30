@@ -53,6 +53,10 @@ class Ui(Protocol):
 
     async def view(self, title: str, text: str) -> None: ...
 
+    async def compare(self, title: str, left: Path, right: Path) -> None:
+        """Show two files side by side (read-only)."""
+        ...
+
 
 @dataclass
 class Outcome:
@@ -71,9 +75,10 @@ class ApplyCheck:
 
 async def run(cwd: Path, *args: str, timeout: float = 600) -> tuple[int, str]:
     """Run a command; return (exit code, stdout + stderr)."""
+    # No controlling terminal: a tool asking for a password (osc, ssh) must fail, not read the TUI's keys.
     proc = await asyncio.create_subprocess_exec(
         *args, cwd=cwd, env={**os.environ, **GIT_ENV}, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True,
     )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
@@ -298,7 +303,8 @@ class Backporter:
                 # It must run in the main checkout: its database is in that .git directory.
                 proc = await asyncio.create_subprocess_exec(
                     *args, cwd=self.cfg.path, env={**os.environ, **GIT_ENV, "LINUX_GIT": str(self.linux)},
-                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True)
                 out, _ = await proc.communicate()
                 found = re.findall(r"^([0-9a-f]{40})$", out.decode(errors="replace"), re.M)
             message = (await run(self.linux, "git", "log", "-1", "--format=%b", sha))[1]
@@ -764,12 +770,15 @@ class Backporter:
                     self.ui.log(f"    {file} #{n}{f' ({function})' if function else ''}: {reason}", "yellow")
             _, diff = await run(ws.work, "diff", "-u", str(ws.work / "upstream.patch"), str(patch_path))
             await self.ask_about(session)
-            choices = [("c", "commit"), ("v", "view"), ("q", "ask about it"), ("e", "edit by hand"),
-                       ("r", "retry with a hint"), ("d", "discard")]
+            choices = [("c", "commit"), ("v", "view"), ("s", "side by side"), ("q", "ask about it"),
+                       ("e", "edit by hand"), ("r", "retry with a hint"), ("d", "discard")]
             while True:
                 key = await self.ui.ask("Use the adapted patch?", choices, "v")
                 if key == "q":
                     await self.ask_about(session)
+                    continue
+                if key == "s":
+                    await self.side_by_side(ws, sha, patch_path)
                     continue
                 if key != "v":
                     break
@@ -794,6 +803,51 @@ class Backporter:
                 continue
             patch_path.write_text(original)
             return None
+
+    async def side_by_side(self, ws, sha: str, patch_path: Path) -> None:
+        """Compare the suggestion with the original, two columns, read-only.
+
+        View 2 (the default) puts the upstream file with the fix next to the SUSE file with the
+        adapted patch: does the result do what the fix does upstream?
+        """
+        views = [("2", "fix in both kernels: upstream with the fix | SUSE with the adapted patch"),
+                 ("1", "patch vs patch: upstream patch | adapted patch"),
+                 ("3", "what it does to SUSE: SUSE before | SUSE after"), ("b", "back")]
+        view = await self.ui.ask("Compare side by side", views, "2")
+        if view == "b":
+            return
+        root = self.scratch / "side-by-side"
+        shutil.rmtree(root, ignore_errors=True)
+        if view == "1":
+            pairs = [("patch", ws.work / "upstream.patch", patch_path)]
+            sides = ("upstream", "adapted")
+        else:
+            pairs = [(f.path, None, None) for f in ws.files]
+            sides = ("upstream-fix", "suse-adapted") if view == "2" else ("suse-before", "suse-after")
+        if len(pairs) > 1:
+            files = [(str(i), path) for i, (path, _, _) in enumerate(pairs, 1)]
+            key = await self.ui.ask("Which file?", files + [("a", "all, one after another")], "1")
+            if key != "a":
+                pairs = [pairs[int(key) - 1]]
+        for path, left_src, right_src in pairs:
+            left, right = root / sides[0] / Path(path).name, root / sides[1] / Path(path).name
+            if view != "1":
+                left, right = root / sides[0] / path, root / sides[1] / path
+            for target in (left, right):
+                target.parent.mkdir(parents=True, exist_ok=True)
+            if view == "1":
+                left.write_text(left_src.read_text(errors="replace"))
+                right.write_text(right_src.read_text(errors="replace"))
+            elif view == "2":
+                code, text = await run(self.linux, "git", "show", f"{sha}:{path}")
+                left.write_text(text if code == 0 else "")  # a file the adaptation added
+                right.write_text((ws.b / path).read_text(errors="replace") if (ws.b / path).exists() else "")
+            else:
+                left.write_text((ws.a / path).read_text(errors="replace") if (ws.a / path).exists() else "")
+                right.write_text((ws.b / path).read_text(errors="replace") if (ws.b / path).exists() else "")
+            for target in (left, right):
+                target.chmod(0o444)  # read-only: editing these doesn't change the patch
+            await self.ui.compare(f"{path}: {sides[0]} | {sides[1]}", left, right)
 
     async def ask_about(self, session) -> None:
         """Questions about the backport, answered in the assistant's own conversation."""
@@ -876,6 +930,47 @@ def viewer_command(viewer: str) -> list[str] | None:
     return argv if argv and shutil.which(argv[0]) else None
 
 
+def diff_command(template: str, left: Path, right: Path) -> list[str] | None:
+    """The diff viewer for two files, from a template like "nvim -d -R {left} {right}"."""
+    argv = shlex.split(template or "")
+    if not argv or not shutil.which(argv[0]):
+        return None
+    if not any("{left}" in a or "{right}" in a for a in argv):
+        argv += ["{left}", "{right}"]
+    return [a.replace("{left}", str(left)).replace("{right}", str(right)) for a in argv]
+
+
+def run_command(argv: list[str]) -> bool:
+    try:
+        return subprocess.run(argv).returncode == 0
+    except OSError:
+        return False
+
+
+def side_by_side_text(left: str, right: str, width: int = 160, context: int = 3) -> str:
+    """A `diff -y`-style rendering of the changed regions, for when there is no diff viewer."""
+    import difflib
+
+    a, b = left.splitlines(), right.splitlines()
+    col = max(20, (width - 7) // 2)
+
+    def cell(lines: list[str], i: int) -> str:
+        text = lines[i].expandtabs(4) if 0 <= i < len(lines) else ""
+        return (text[:col - 1] + "…") if len(text) > col else text.ljust(col)
+
+    out = []
+    for group in difflib.SequenceMatcher(None, a, b, autojunk=False).get_grouped_opcodes(context):
+        out.append(f"{'@@ ' + str(group[0][1] + 1):<{col}}   @@ {group[0][3] + 1}")
+        for tag, i1, i2, j1, j2 in group:
+            for k in range(max(i2 - i1, j2 - j1)):
+                i, j = i1 + k if i1 + k < i2 else -1, j1 + k if j1 + k < j2 else -1
+                mark = {"equal": " ", "replace": "|", "delete": "<", "insert": ">"}[tag]
+                if tag == "replace" and (i < 0 or j < 0):
+                    mark = "<" if j < 0 else ">"
+                out.append(f"{cell(a, i)} {mark} {cell(b, j)}")
+    return "\n".join(out) if out else "(the two sides are identical)"
+
+
 def run_viewer(argv: list[str], text: str) -> bool:
     """Pipe ``text`` into the viewer (it reads keys from the terminal, like `tig < patch`)."""
     try:
@@ -887,11 +982,12 @@ def run_viewer(argv: list[str], text: str) -> bool:
 class ConsoleUi:
     """Terminal prompts for `dashboard backport`."""
 
-    def __init__(self, viewer: str = "tig"):
+    def __init__(self, viewer: str = "tig", diff_viewer: str = ""):
         from rich.console import Console
 
         self.console = Console(highlight=False)
         self.viewer = viewer_command(viewer)
+        self.diff_viewer = diff_viewer
 
     def log(self, text: str, style: str = "") -> None:
         self.console.print(text, style=style or None, markup=False)
@@ -914,3 +1010,12 @@ class ConsoleUi:
         if self.viewer and await asyncio.to_thread(run_viewer, self.viewer, text):
             return
         await asyncio.to_thread(pydoc.pager, text)
+
+    async def compare(self, title: str, left: Path, right: Path) -> None:
+        import pydoc
+
+        if (argv := diff_command(self.diff_viewer, left, right)) and await asyncio.to_thread(run_command, argv):
+            return
+        text = side_by_side_text(left.read_text(errors="replace"), right.read_text(errors="replace"),
+                                 shutil.get_terminal_size().columns)
+        await asyncio.to_thread(pydoc.pager, f"{title}\n\n{text}\n")

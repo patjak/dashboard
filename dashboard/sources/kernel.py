@@ -33,27 +33,42 @@ CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,}\b")
 GIT_ENV = {"GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=20", "GIT_TERMINAL_PROMPT": "0"}
 
 
-async def run(cfg: KernelConfig, *args: str, timeout: float = 120, check: bool = True) -> str:
+async def run_full(cfg: KernelConfig, *args: str, timeout: float = 120) -> tuple[int, str, str]:
+    """(exit code, stdout, stderr); exit code 124 on timeout."""
+    # No controlling terminal: a tool asking for a password (osc, ssh) must fail, not read the TUI's keys.
     proc = await asyncio.create_subprocess_exec(
         *args, cwd=cfg.path, env={**os.environ, **GIT_ENV},
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
         proc.kill()
-        raise SourceError(f"kernel: {args[0]} {args[1] if len(args) > 1 else ''} timed out") from None
+        return 124, "", f"timed out after {timeout:.0f}s"
+    return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
+
+
+def error_text(err: str, limit: int = 600) -> str:
+    """All of a tool's error output on one line (git's reason is rarely in the last line)."""
+    text = " ".join(line.strip() for line in err.splitlines() if line.strip())
+    return text if len(text) <= limit else text[:limit] + " …"
+
+
+async def run(cfg: KernelConfig, *args: str, timeout: float = 120, check: bool = True) -> str:
+    code, out, err = await run_full(cfg, *args, timeout=timeout)
+    if code == 124:
+        raise SourceError(f"kernel: {args[0]} {args[1] if len(args) > 1 else ''} timed out")
     # git grep exits 1 when nothing matches; that's not an error.
-    if check and proc.returncode not in (0, 1):
-        lines = err.decode(errors="replace").strip().splitlines()
-        raise SourceError(f"kernel: {lines[-1] if lines else f'{args[0]} exited with {proc.returncode}'}")
-    return out.decode(errors="replace")
+    if check and code not in (0, 1):
+        raise SourceError(f"kernel: {' '.join(args[:2])}: {error_text(err) or f'exit {code}'}")
+    return out
 
 
 async def succeeds(cfg: KernelConfig, *args: str) -> bool:
     proc = await asyncio.create_subprocess_exec(
         *args, cwd=cfg.path, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
     )
     return await proc.wait() == 0
 
@@ -113,14 +128,41 @@ def parse_check(output: str) -> CheckResult:
     return result
 
 
-async def check_kernel_fix(cfg: KernelConfig, cve: str) -> str:
-    return await run(cfg, "./scripts/check-kernel-fix", cve, timeout=600, check=False)
+async def check_kernel_fix(cfg: KernelConfig, cve: str) -> tuple[str, str]:
+    """(output, problem): problem is "" when the script gave a usable answer."""
+    code, out, err = await run_full(cfg, "./scripts/check-kernel-fix", cve, timeout=600)
+    result = parse_check(out)
+    if result.summary or HEADER_RE.search(out):
+        return out, ""
+    detail = error_text(err) or error_text(out) or f"exit {code}"
+    return out, f"check-kernel-fix {cve} failed (keeping the previous result): {detail}"
 
 
 # Refs
 
+def fetch_problem(err: str, code: int) -> str:
+    """Why `git fetch origin` failed, in words, with git/ssh's own output after it."""
+    if code == 124:
+        return "git fetch origin timed out"
+    if "Could not resolve hostname" in err or "Name or service not known" in err:
+        reason = "can't resolve the git server's name: is the VPN up?"
+    elif "Permission denied" in err or "publickey" in err:
+        reason = ("ssh couldn't authenticate. A passphrase-protected key needs an ssh-agent "
+                  "(eval $(ssh-agent); ssh-add) in the environment the dashboard starts from; "
+                  "the dashboard can't ask for passphrases")
+    elif "Connection timed out" in err or "Connection refused" in err or "No route to host" in err:
+        reason = "can't reach the git server: is the VPN up?"
+    elif "Host key verification failed" in err:
+        reason = "ssh doesn't know the server's host key yet; run `git fetch origin` once in a terminal"
+    else:
+        reason = "git fetch origin failed"
+    return f"{reason} ({error_text(err)})" if err.strip() else reason
+
+
 async def fetch_origin(cfg: KernelConfig) -> None:
-    await run(cfg, "git", "fetch", "--quiet", "origin", timeout=900)
+    code, _, err = await run_full(cfg, "git", "fetch", "--quiet", "origin", timeout=900)
+    if code != 0:
+        raise SourceError(fetch_problem(err, code))
 
 
 async def for_next_branches(cfg: KernelConfig) -> dict[str, str]:
@@ -211,7 +253,7 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
         try:
             await fetch_origin(cfg)
         except SourceError as exc:
-            errors.append(f"{exc} (using refs from the last fetch)")
+            errors.append(f"{exc}. Using the refs from the last successful fetch.")
 
     for cve, info in cves.items():
         store.save_cve(cve, bug=info.get("bug", ""), title=info.get("title", ""))
@@ -221,7 +263,10 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
         todo = [c for c in cves if force or stale((store.cve(c) or {}).get("checked_at", ""), cfg.refresh_hours)]
         for i, cve in enumerate(todo, 1):
             say(f"check-kernel-fix {cve} ({i}/{len(todo)})…")
-            output = await check_kernel_fix(cfg, cve)
+            output, problem = await check_kernel_fix(cfg, cve)
+            if problem:
+                errors.append(problem)
+                continue  # the stored result from the last good run stays
             result = parse_check(output)
             store.save_cve(cve, cvss=result.cvss, summary=result.summary, output=output, checked_at=now())
             checks[cve] = result
