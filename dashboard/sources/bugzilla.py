@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import httpx
 
 from dashboard.config import BugzillaConfig
-from dashboard.models import Activity, Item, parse_time
+from dashboard.models import Activity, Item, parse_time, comment_text
 from dashboard.sources import SourceError, get_with_retry
 
 FIELDS = "id,alias,summary,status,resolution,priority,severity,product,component,last_change_time,flags"
@@ -133,6 +133,7 @@ def comment_activities(bug: dict, comments: list[dict], email: str, start: datet
         out.append(Activity(
             key=f"bugzilla:{bug['id']}", ref=f"Bug {bug['id']}", title=bug.get("summary", ""),
             when=comment["time"], text="Reported" if comment.get("count") == 0 else "Commented",
+            detail=comment_text(comment.get("text") or ""),  # private comments too: the report is internal
         ))
     return out
 

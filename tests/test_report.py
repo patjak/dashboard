@@ -218,3 +218,70 @@ def test_store_journal_and_topic_events():
     assert store.journal_entry(week[0].id).rating == "RED"
     store.delete_journal(week[0].id)
     assert len(store.journal()) == 1
+
+
+def test_comments_in_the_report():
+    from datetime import datetime, timezone
+
+    from dashboard.models import Activity, comment_text, excerpt
+
+    long = "Bisected the hang to the new lock in foo_probe(); " + "the device waits for the lock forever. " * 8
+    acts = [
+        Activity("jira:PED-1", "PED-1", "Feature", "2026-11-24T10:00:00Z", "Status: Open -> In Progress"),
+        Activity("jira:PED-1", "PED-1", "Feature", "2026-11-24T11:00:00Z", "Commented", detail=comment_text(long)),
+        Activity("jira:PED-1", "PED-1", "Feature", "2026-11-25T11:00:00Z", "Commented", detail="Patch sent upstream."),
+    ]
+    [e] = report.build_entries(acts, [], set())
+    assert e.actions == ["Status: Open -> In Progress"]
+    assert e.comments == [comment_text(long), "Patch sent upstream."]
+    assert e.activity[0] == "Status: Open -> In Progress"
+    assert e.activity[1].startswith('Commented: "Bisected the hang') and e.activity[1].endswith('…"')
+    assert len(e.activity[1]) < 180
+    assert e.activity[2] == 'Commented: "Patch sent upstream."'
+    assert excerpt("short") == "short"
+
+
+def test_comment_text_drops_quotes_and_caps():
+    from dashboard.models import comment_text
+
+    text = "(In reply to Someone from comment #3)\n> their words\n> more\nMy answer:\n\n  it works now."
+    assert comment_text(text) == "My answer: it works now."
+    capped = comment_text("word " * 2000, limit=100)
+    assert len(capped) <= 104 and capped.endswith("[…]")
+
+
+def test_jira_markup_as_plain_text():
+    from dashboard.sources.jira import plain_text
+
+    markup = ("h3. Analysis\n[~jdoe] the crash is in *foo()*, see [the log|https://x/y].\n"
+              "{quote}their earlier words{quote}\n{code:c}x = 1;{code}\n{noformat}" + "log line\n" * 60
+              + "{noformat}\n{color:red}fixed{color}")
+    assert plain_text(markup) == ("Analysis @jdoe the crash is in *foo()*, see the log. x = 1; "
+                                  "[60 lines of code/log] fixed")
+
+
+def test_jira_comments_keep_their_text():
+    from datetime import datetime, timezone
+
+    from dashboard.sources.jira import issue_activities
+
+    issue = {"key": "PED-1", "fields": {"summary": "S", "comment": {"comments": [
+        {"author": {"name": "me"}, "created": "2026-11-24T10:00:00.000+0000", "body": "Found the [~x] bug."},
+        {"author": {"name": "other"}, "created": "2026-11-24T11:00:00.000+0000", "body": "not mine"},
+    ]}}}
+    start = datetime(2026, 11, 23, tzinfo=timezone.utc)
+    acts = issue_activities(issue, "me", start, datetime(2026, 11, 30, tzinfo=timezone.utc))
+    assert [(a.text, a.detail) for a in acts] == [("Commented", "Found the @x bug.")]
+
+
+def test_bugzilla_comments_keep_their_text_private_too():
+    from datetime import datetime, timezone
+
+    from dashboard.sources.bugzilla import comment_activities
+
+    comments = [{"creator": "me@suse.com", "time": "2026-11-24T10:00:00Z", "count": 2, "is_private": True,
+                 "text": "(In reply to X from comment #1)\n> why?\nBecause the lock is taken twice."}]
+    start = datetime(2026, 11, 23, tzinfo=timezone.utc)
+    acts = comment_activities({"id": 1, "summary": "S"}, comments, "me@suse.com", start,
+                              datetime(2026, 11, 30, tzinfo=timezone.utc))
+    assert [(a.text, a.detail) for a in acts] == [("Commented", "Because the lock is taken twice.")]

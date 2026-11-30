@@ -35,6 +35,11 @@ The draft is built from:
 - **Bugzilla**: comments, status/resolution/assignee changes and answered
   needinfos by me on any bug I'm assigned to, reported or commented on.
 - **Jira**: issues I created, commented on or changed.
+- **Your comments** in Bugzilla (private ones too) and Jira are read, not
+  just counted. The plain draft shows each one as a short quote:
+  `Commented: "The patches requested by Intel are now in the SL-16.1
+  branch."`. Quoted text from others, Jira markup and long code or log
+  blocks are left out.
 - **OBS**: commits to my packages, and requests I submitted, accepted,
   declined or reviewed. Requests are filed under the package they touch.
 - **CVEs**: "Pushed to for-next: SL-16.0" and "Merged into: SL-16.0", dated
@@ -71,8 +76,10 @@ With a model set under `[ollama]`, `ctrl+g` in the report screen (or
 `dashboard report --ai`) has a model on an Ollama server write each item's
 description. The layout, ratings and `[Bug …]` heading lines stay as above:
 the model is asked about one item at a time and only writes the text under
-its heading. It gets the item's activity, your journal notes (weighted
-highest), the item's current state and details, and your local notes on it.
+its heading. It gets the item's activity, your journal notes and the full
+text of your comments (these two weigh highest), the item's current state
+and details, and your local notes on it. It's asked to say what the
+comments show was found, done or proposed, not to retell them.
 Items the model fails on keep their plain activity lines.
 
 ```toml

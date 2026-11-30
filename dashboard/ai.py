@@ -30,8 +30,10 @@ Rules:
 - Use only the facts given. Do not invent versions, branches, causes, fixes \
 or outcomes. Something debugged or investigated is not "fixed" or \
 "resolved" unless the facts say so.
-- Prefer the engineer's own notes; they say what the work actually was. \
-Activity lines are supporting evidence.
+- Prefer the engineer's own notes and comments; they say what the work \
+actually was. Read the comments for what was found, done, proposed or \
+asked, and what the outcome was; don't retell the conversation. Activity \
+lines are supporting evidence.
 - Summarize instead of listing every event. Leave out request numbers \
 unless they matter.
 - Plain text only: no markdown, bullets or line breaks.
@@ -57,10 +59,13 @@ SCHEMA = {
 
 
 def item_prompt(ref: str, title: str, rating: str, activity: list[str], notes: list[str],
-                context: list[str]) -> str:
+                context: list[str], comments: list[str] = ()) -> str:
     parts = [f"Item: {f'[{ref}] ' if ref else ''}{title}".rstrip(), f"Report status: {rating}"]
     if notes:
         parts.append("My notes on the work this period:\n" + "\n".join(f"- {n}" for n in notes))
+    if comments:
+        parts.append("My comments on the item this period (oldest first):\n"
+                     + "\n".join(f"- {c}" for c in comments))
     if activity:
         parts.append("Recorded activity this period:\n" + "\n".join(f"- {a}" for a in activity))
     if context:

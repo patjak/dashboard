@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
@@ -75,6 +77,24 @@ class Activity:
     title: str
     when: str  # ISO 8601
     text: str  # e.g. "Commented", "Status: NEW -> IN_PROGRESS"
+    detail: str = ""  # what I wrote, for comments (cleaned up by comment_text)
+
+
+COMMENT_LIMIT = 3000  # characters of one comment kept for the report's AI
+
+
+def comment_text(text: str, limit: int = COMMENT_LIMIT) -> str:
+    """A comment as plain prose for the report: other people's quoted text (``> ...``,
+    "(In reply to X from comment #3)") dropped, whitespace collapsed, very long ones cut."""
+    lines = [line for line in text.splitlines()
+             if not line.lstrip().startswith(">") and not re.match(r"\s*\(In reply to .*\)\s*$", line)]
+    flat = " ".join(" ".join(lines).split())
+    return flat if len(flat) <= limit else flat[:limit].rsplit(" ", 1)[0] + " […]"
+
+
+def excerpt(text: str, limit: int = 160) -> str:
+    """The start of a comment, cut at a word, for the plain report."""
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0].rstrip(",.;:") + "…"
 
 
 @dataclass

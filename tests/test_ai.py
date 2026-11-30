@@ -95,3 +95,10 @@ work report - me - week 48
     assert label == "Bug 1"
     assert "Current state: NEW" in prompt and "SLES / Kernel" in prompt
     assert "My note on this item: only on Elkhart Lake" in prompt
+
+
+def test_item_prompt_includes_my_comments():
+    prompt = ai.item_prompt("PED-1", "Feature", "GREEN", ["Status: Open -> In Progress"], [], [],
+                            ["Bisected it to foo().", "Patch sent upstream."])
+    assert "My comments on the item this period (oldest first):\n- Bisected it to foo().\n- Patch sent upstream." in prompt
+    assert "notes and comments" in ai.SYSTEM_PROMPT
