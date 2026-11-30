@@ -24,6 +24,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from dashboard import logs
 from dashboard.config import KernelConfig
 from dashboard.models import Item
 from dashboard.sources import SourceError
@@ -45,8 +46,12 @@ async def run_full(cfg: KernelConfig, *args: str, timeout: float = 120) -> tuple
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
         proc.kill()
+        logs.command_failed(args, 124, "timed out", cfg.path)
         return 124, "", f"timed out after {timeout:.0f}s"
-    return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
+    out_text, err_text = out.decode(errors="replace"), err.decode(errors="replace")
+    if proc.returncode not in (0, 1):  # 1 is "no match" for git grep
+        logs.command_failed(args, proc.returncode, err_text or out_text, cfg.path)
+    return proc.returncode, out_text, err_text
 
 
 def error_text(err: str, limit: int = 600) -> str:
@@ -140,11 +145,22 @@ async def check_kernel_fix(cfg: KernelConfig, cve: str) -> tuple[str, str]:
 
 # Refs
 
+GIT_LOCKED = ("cannot lock ref", ".lock': File exists", "Unable to create", "index.lock",
+              "Another git process seems to be running")
+
+
+def git_locked(output: str) -> bool:
+    """git refused because another git command in the same repository holds a lock."""
+    return any(marker in output for marker in GIT_LOCKED)
+
+
 def fetch_problem(err: str, code: int) -> str:
     """Why `git fetch origin` failed, in words, with git/ssh's own output after it."""
     if code == 124:
         return "git fetch origin timed out"
-    if "Could not resolve hostname" in err or "Name or service not known" in err:
+    if git_locked(err):
+        reason = "another git command is running in kernel-source (it holds a lock); try again in a moment"
+    elif "Could not resolve hostname" in err or "Name or service not known" in err:
         reason = "can't resolve the git server's name: is the VPN up?"
     elif "Permission denied" in err or "publickey" in err:
         reason = ("ssh couldn't authenticate. A passphrase-protected key needs an ssh-agent "

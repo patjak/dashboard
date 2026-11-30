@@ -30,9 +30,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from dashboard import locks, logs
 from dashboard.config import KernelConfig, OllamaConfig
 from dashboard.sources import SourceError
-from dashboard.sources.kernel import GIT_ENV, CheckResult, parse_check
+from dashboard.sources.kernel import GIT_ENV, CheckResult, error_text, git_locked, parse_check
 
 BLACKLIST_REASONS = ("comment fixes", "documentation fixes", "not applicable", "config disabled",
                      "Will be unblacklisted by DRM backport")
@@ -84,15 +85,21 @@ async def run(cwd: Path, *args: str, timeout: float = 600) -> tuple[int, str]:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
         proc.kill()
+        logs.command_failed(args, 124, "timed out", cwd)
         return 124, f"{args[0]} timed out after {timeout:.0f}s"
-    return proc.returncode, out.decode(errors="replace")
+    text = out.decode(errors="replace")
+    if proc.returncode not in (0, 1):  # 1 is "no match" for git grep and friends
+        logs.command_failed(args, proc.returncode, text, cwd)
+    return proc.returncode, text
 
 
 async def must(cwd: Path, *args: str, timeout: float = 600) -> str:
     code, out = await run(cwd, *args, timeout=timeout)
     if code != 0:
-        last = out.strip().splitlines()[-1] if out.strip() else f"exit {code}"
-        raise BackportError(f"{' '.join(args[:3])}: {last}")
+        detail = error_text(out) or f"exit {code}"
+        if git_locked(out):
+            detail = f"another git command is running in this repository; try again in a moment ({detail})"
+        raise BackportError(f"{' '.join(args[:3])}: {detail}")
     return out
 
 
@@ -203,6 +210,7 @@ class Backporter:
         self.transport = transport  # for tests: a fake Ollama
         self._known: tuple[set[str], set[str]] | None = None
         self._siblings: dict[str, list[str]] = {}
+        self._lock: int | None = None
         self._warned_db = False
 
     @property
@@ -230,6 +238,12 @@ class Backporter:
         if (await run(repo, "git", "rev-parse", "--verify", "--quiet", f"refs/remotes/{origin}"))[0] != 0:
             raise BackportError(f"{origin} does not exist")
 
+        lock_path = Path(self.cfg.worktree_dir).expanduser() / f"{safe_name(self.work_branch)}.lock"
+        self._lock = locks.try_lock(lock_path)
+        if self._lock is None:
+            pid = locks.holder(lock_path)
+            raise BackportError(f"Another dashboard{f' (pid {pid})' if pid else ''} is backporting to "
+                                f"{self.work_branch} right now; wait for it to finish.")
         self.worktree = await self.find_or_create_worktree(repo, origin)
         status = await must(self.worktree, "git", "status", "--porcelain", "--untracked-files=normal")
         if status.strip():
@@ -490,7 +504,13 @@ class Backporter:
     # Driving it
 
     async def backport(self, refs_or_shas: list[str]) -> list[Outcome]:
-        if self.worktree is None:
+        try:
+            return await self._backport(refs_or_shas)
+        finally:
+            self.close()  # the branch is free again, however the run ended
+
+    async def _backport(self, refs_or_shas: list[str]) -> list[Outcome]:
+        if self.worktree is None or self._lock is None:
             await self.prepare()
         outcomes: list[Outcome] = []
         queue = list(refs_or_shas)
@@ -912,6 +932,11 @@ class Backporter:
         errors = [line.replace(prefix, "") for line in out.splitlines()
                   if "error:" in line or "warning:" in line]
         return False, (errors or [line.replace(prefix, "") for line in out.splitlines()[-15:]])[:40]
+
+    def close(self) -> None:
+        """Let other dashboards work on this branch again."""
+        locks.release(self._lock)
+        self._lock = None
 
     async def summary(self) -> list[str]:
         origin = f"origin/{self.branch}"

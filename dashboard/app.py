@@ -10,17 +10,18 @@ from pathlib import Path
 
 from rich.text import Text
 from textual import work
+from textual.worker import Worker, WorkerState
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.widgets import DataTable, Footer, Header, Static, TabbedContent, TabPane
 
-from dashboard import backport, legacy, report
+from dashboard import backport, doctor, legacy, locks, logs, report
 from dashboard.config import CONFIG_PATH, DATA_DIR, Config, load_config
 from dashboard.models import TOPIC_STATUSES, Item, JournalEntry, Topic, report_label
 from dashboard.screens import (
     BackportDialog, BackportScreen, ConfirmScreen, JournalScreen, NoteScreen, PeriodScreen, ReportScreen,
-    SettingsScreen, TopicScreen,
+    SettingsScreen, TopicScreen, ViewScreen,
 )
 from dashboard.sources import SourceError, bugzilla, jira, kernel, obs
 from dashboard.store import Store
@@ -95,6 +96,7 @@ class Dashboard(App):
         Binding("c", "check_cves", "Check CVEs"),
         Binding("b", "backport", "Backport"),
         Binding("S", "settings", "Settings"),
+        Binding("D", "doctor", "Doctor"),
         Binding("1", "tab('overview')", "Overview", show=False),
         Binding("2", "tab('bugzilla')", "Bugzilla", show=False),
         Binding("3", "tab('jira')", "Jira", show=False),
@@ -104,10 +106,11 @@ class Dashboard(App):
         Binding("7", "tab('journal')", "Journal", show=False),
     ]
 
-    def __init__(self, config: Config, store: Store):
+    def __init__(self, config: Config, store: Store, other_instance: str = ""):
         super().__init__()
         self.config = config
         self.store = store
+        self.other_instance = other_instance  # pid of another running dashboard, if any
         self.items: dict[str, dict[str, Item]] = {name: {} for name in SOURCES}
         self.state: dict[str, str] = {}  # per-source status text for the subtitle
         self.cve_items: dict[str, Item] = {}
@@ -154,6 +157,54 @@ class Dashboard(App):
         self.populate_all()
         self.action_refresh()
         self.set_interval(AUTO_REFRESH_SECONDS, self.action_refresh)
+        for problem in self.config.problems:
+            self.notify(problem, title="Config problem", severity="error", timeout=30)
+        self.startup_check()
+        if self.other_instance:
+            self.notify(f"Another dashboard is running (pid {self.other_instance}). Two at once can get in each "
+                        "other's way; backports to the same branch are refused.", severity="warning", timeout=20)
+
+    # Doctor: is the setup in working order?
+
+    @work(group="doctor", exclusive=True, exit_on_error=False)
+    async def startup_check(self) -> None:
+        """The quick checks (no service logins); speak up only if something is wrong."""
+        findings = await doctor.run_checks(self.config, full=False)
+        doctor.log_findings(findings)
+        bad = [f for f in findings if f.status != "ok" and f.area != "config"]  # config: already shown
+        if bad:
+            lines = "\n".join(f"{doctor.SYMBOLS[f.status]} {f.area}: {f.message}" for f in bad[:4])
+            more = f"\n… and {len(bad) - 4} more" if len(bad) > 4 else ""
+            self.notify(f"{lines}{more}\nPress D for the full check.", title="Setup",
+                        severity="error" if any(f.status == "fail" for f in bad) else "warning", timeout=30)
+
+    def action_doctor(self) -> None:
+        self.run_doctor()
+
+    @work(group="doctor", exclusive=True, exit_on_error=False)
+    async def run_doctor(self) -> None:
+        self.notify("Checking the setup…", timeout=5)
+        findings = await doctor.run_checks(self.config, full=True)
+        doctor.log_findings(findings)
+        await self.push_screen_wait(ViewScreen("Doctor", doctor.render(findings)))
+
+    # Errors: logged, and no background task may take the app down
+
+    def notify(self, message, *, title="", severity="information", timeout=None, markup=True) -> None:
+        if severity in ("error", "warning"):
+            logs.log.warning("%s%s", f"{title}: " if title else "", message)
+        kwargs = {"title": title, "severity": severity, "markup": markup}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        super().notify(message, **kwargs)
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        if event.state == WorkerState.ERROR:
+            error = event.worker.error
+            logs.log.error("background task %s failed", event.worker.name,
+                           exc_info=(type(error), error, error.__traceback__) if error else None)
+            self.notify(f"{type(error).__name__}: {error} (details in {logs.LOG_PATH})",
+                        title="Something went wrong", severity="error", timeout=30)
 
     def table(self, name: str) -> DataTable:
         return self.query_one(f"#table-{name}", DataTable)
@@ -172,7 +223,7 @@ class Dashboard(App):
                 self.state[name] = "off"
         self.update_subtitle()
 
-    @work(group="refresh", exclusive=False)
+    @work(group="refresh", exclusive=False, exit_on_error=False)
     async def refresh_source(self, name: str) -> None:
         label, fetch = SOURCES[name]
         try:
@@ -217,7 +268,7 @@ class Dashboard(App):
         else:
             self.check_cves(force=True)
 
-    @work(group="cves", exclusive=True)
+    @work(group="cves", exclusive=True, exit_on_error=False)
     async def check_cves(self, force: bool = False) -> None:
         self.cves_checked = datetime.now()
 
@@ -738,6 +789,8 @@ def run_backport(config: Config, store: Store, args: argparse.Namespace) -> int:
         except backport.BackportError as exc:
             ui.log(str(exc), "bold red")
             return 1
+        finally:
+            porter.close()
         return 0 if all(o.result != "failed" for o in outcomes) else 1
 
     try:
@@ -745,6 +798,13 @@ def run_backport(config: Config, store: Store, args: argparse.Namespace) -> int:
     except (KeyboardInterrupt, EOFError):
         print("\nInterrupted. Check the worktree for a half-done patch.", file=sys.stderr)
         return 130
+
+
+def run_doctor(config: Config) -> int:
+    findings = asyncio.run(doctor.run_checks(config, full=True))
+    doctor.log_findings(findings)
+    print(doctor.render(findings))
+    return 1 if any(f.status == "fail" for f in findings) else 0
 
 
 def run_import(config: Config, store: Store, args: argparse.Namespace) -> int:
@@ -799,22 +859,38 @@ def main() -> None:
     bp.add_argument("--mainline", default="", help="Patch-mainline value when the commit isn't in a tag yet")
     bp.add_argument("--yes", "-y", action="store_true", help="commit what applies, skip what doesn't, no questions")
     bp.add_argument("--no-fetch", action="store_true", help="skip git fetch origin")
+    commands.add_parser("doctor", help="check that everything the dashboard depends on works")
     imp = commands.add_parser("import-legacy", help="import the old dashboard's ~/.dashboard.xml (read only)")
     imp.add_argument("--xml", type=Path, default=Path.home() / ".dashboard.xml", help="old storage file")
     imp.add_argument("--dry-run", action="store_true", help="show what would be imported without writing")
     imp.add_argument("--no-fetch", action="store_true", help="don't fetch bug summaries from Bugzilla")
     args = parser.parse_args()
 
+    logs.setup()
     config = load_config(args.config)
+    for problem in config.problems:
+        logs.log.warning("config: %s", problem)
+        if args.command:
+            print(f"config problem: {problem}", file=sys.stderr)
     store = Store(args.db)
     try:
         if args.command == "report":
             sys.exit(run_report(config, store, args))
         if args.command == "backport":
             sys.exit(run_backport(config, store, args))
+        if args.command == "doctor":
+            sys.exit(run_doctor(config))
         if args.command == "import-legacy":
             sys.exit(run_import(config, store, args))
-        Dashboard(config, store).run()
+        lock_path = args.db.parent / "dashboard.lock"
+        lock = locks.try_lock(lock_path)
+        try:
+            Dashboard(config, store, other_instance="" if lock is not None else locks.holder(lock_path) or "?").run()
+        finally:
+            locks.release(lock)
+    except Exception:
+        logs.log.exception("the dashboard crashed")
+        raise
     finally:
         store.close()
 

@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
+from dashboard import logs
 from dashboard.config import ObsConfig
 from dashboard.models import Activity, Item, package_label, parse_time
 from dashboard.sources import SourceError
@@ -54,6 +55,8 @@ async def osc_api(apiurl: str, path: str) -> ET.Element:
         proc.kill()
         raise SourceError(f"OBS: osc didn't answer within {OSC_TIMEOUT}s") from None
     if proc.returncode != 0:
+        logs.command_failed(["osc", "-A", apiurl, "api", path], proc.returncode,
+                            (out + b"\n" + err).decode(errors="replace"))
         raise SourceError(osc_error(out, err, proc.returncode))
     return ET.fromstring(out)
 

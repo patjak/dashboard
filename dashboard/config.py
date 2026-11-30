@@ -15,6 +15,7 @@ import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import get_origin, get_type_hints
 from urllib.parse import urlparse
 
 
@@ -24,6 +25,7 @@ def _xdg(var: str, default: str) -> Path:
 
 CONFIG_PATH = _xdg("XDG_CONFIG_HOME", ".config") / "dashboard" / "config.toml"
 DATA_DIR = _xdg("XDG_DATA_HOME", ".local/share") / "dashboard"
+STATE_DIR = _xdg("XDG_STATE_HOME", ".local/state") / "dashboard"
 
 SAMPLE_CONFIG = """\
 # Dashboard configuration. Remove a section's credentials to disable it.
@@ -216,6 +218,7 @@ class Config:
     ollama: OllamaConfig = field(default_factory=OllamaConfig)
     kernel: KernelConfig = field(default_factory=KernelConfig)
     path: Path = CONFIG_PATH
+    problems: list[str] = field(default_factory=list)  # what was wrong in the file; defaults were used
 
 
 def _bugzillarc_key(url: str) -> str:
@@ -250,8 +253,43 @@ def _git_user(repo: Path) -> str:
     return email.partition("@")[0]
 
 
-def _section(data: dict, cls, name: str):
-    known = {k: v for k, v in data.get(name, {}).items() if k in cls.__dataclass_fields__}
+def _valid(value, hint) -> tuple[bool, object]:
+    """Whether ``value`` fits the declared type; ints are fine where floats are expected."""
+    origin = get_origin(hint) or hint
+    if origin is bool:
+        return isinstance(value, bool), value
+    if origin is float:
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        return ok, float(value) if ok else value
+    if origin is int:
+        return isinstance(value, int) and not isinstance(value, bool), value
+    if origin is list:
+        return isinstance(value, list) and all(isinstance(v, str) for v in value), value
+    return isinstance(value, str), value
+
+
+TYPE_NAMES = {bool: "true or false", int: "a whole number", float: "a number", list: "a list of strings",
+              str: "a string"}
+
+
+def _section(data: dict, cls, name: str, problems: list[str] | None = None):
+    """Build a config section; values of the wrong type fall back to the default (and are reported)."""
+    table = data.get(name, {})
+    if not isinstance(table, dict):
+        if problems is not None:
+            problems.append(f"[{name}] must be a table; using the defaults")
+        return cls()
+    hints = get_type_hints(cls)
+    known = {}
+    for key, value in table.items():
+        if key not in cls.__dataclass_fields__:
+            continue  # unknown keys are kept in the file but ignored here
+        ok, value = _valid(value, hints[key])
+        if ok:
+            known[key] = value
+        elif problems is not None:
+            expected = TYPE_NAMES.get(get_origin(hints[key]) or hints[key], "something else")
+            problems.append(f"[{name}] {key} = {value!r}: expected {expected}; using the default")
     return cls(**known)
 
 
@@ -260,22 +298,28 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(SAMPLE_CONFIG)
-    data = tomllib.loads(path.read_text())
+    problems: list[str] = []
+    try:
+        data = tomllib.loads(path.read_text())
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        problems.append(f"{path} can't be read ({exc}); using the defaults. Fix it with S or an editor.")
+        data = {}
 
-    bz = _section(data, BugzillaConfig, "bugzilla")
+    bz = _section(data, BugzillaConfig, "bugzilla", problems)
     bz.api_key = bz.api_key or os.environ.get("BUGZILLA_API_KEY", "") or _bugzillarc_key(bz.url)
 
-    jira = _section(data, JiraConfig, "jira")
+    jira = _section(data, JiraConfig, "jira", problems)
     jira.token = jira.token or os.environ.get("JIRA_TOKEN", "")
 
-    obs = _section(data, ObsConfig, "obs")
+    obs = _section(data, ObsConfig, "obs", problems)
     obs.user = obs.user or _oscrc_user(obs.apiurl)
 
-    report = _section(data, ReportConfig, "report")
-    ollama = _section(data, OllamaConfig, "ollama")
+    report = _section(data, ReportConfig, "report", problems)
+    ollama = _section(data, OllamaConfig, "ollama", problems)
 
-    kernel = _section(data, KernelConfig, "kernel")
+    kernel = _section(data, KernelConfig, "kernel", problems)
     if not kernel.user and (kernel.path / ".git").exists():
         kernel.user = _git_user(kernel.path)
 
-    return Config(bugzilla=bz, jira=jira, obs=obs, report=report, ollama=ollama, kernel=kernel, path=path)
+    return Config(bugzilla=bz, jira=jira, obs=obs, report=report, ollama=ollama, kernel=kernel, path=path,
+                  problems=problems)

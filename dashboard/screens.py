@@ -12,7 +12,7 @@ from textual.widgets import (
     Button, Footer, Input, Label, RadioButton, RadioSet, RichLog, Static, Switch, TabbedContent, TabPane, TextArea,
 )
 
-from dashboard import backport, report, settings
+from dashboard import backport, logs, report, settings
 from dashboard.config import Config
 from dashboard.models import RATINGS, JournalEntry, Topic
 from dashboard.store import Store
@@ -265,9 +265,10 @@ class ReportScreen(Screen):
             self.regenerate()
         self.editor.focus()
 
-    @work(exclusive=True)
+    @work(exclusive=True, exit_on_error=False)
     async def regenerate(self, use_ai: bool = False) -> None:
         self.loading = True
+        before = self.editor.text
         self.editor.read_only = True
         self.editor.text = "Collecting activity…"
         model = self.config.ollama.model
@@ -277,6 +278,12 @@ class ReportScreen(Screen):
 
         try:
             text, errors = await report.generate(self.config, self.store, self.period, use_ai, progress)
+        except Exception as exc:  # keep the draft and the app; say what went wrong
+            logs.log.exception("building the report failed")
+            self.editor.text = before
+            self.notify(f"{type(exc).__name__}: {exc}", title="Couldn't build the report", severity="error",
+                        timeout=30)
+            return
         finally:
             self.loading = False
             self.editor.read_only = False
@@ -413,7 +420,7 @@ class SettingsScreen(Screen[bool]):
         elif button_id.startswith("save-"):
             self.action_save()
 
-    @work(group="settings-test")
+    @work(group="settings-test", exit_on_error=False)
     async def run_test(self, name: str) -> None:
         result = self.query_one(f"#result-{name}", Static)
         try:
@@ -683,7 +690,7 @@ class BackportScreen(Screen):
         self.ui = ScreenUi(self, self.config.kernel.viewer, self.config.kernel.diff_viewer)
         self.run_backport()
 
-    @work(exclusive=True)
+    @work(exclusive=True, exit_on_error=False)
     async def run_backport(self) -> None:
         self.running = True
         r = self.request
@@ -699,8 +706,10 @@ class BackportScreen(Screen):
         except backport.BackportError as exc:
             self.ui.log(str(exc), "bold red")
         except Exception as exc:  # keep the log readable instead of crashing the app
+            logs.log.exception("backport failed")
             self.ui.log(f"{type(exc).__name__}: {exc}", "bold red")
         finally:
+            porter.close()
             self.running = False
             self.ui.log("\nDone. Esc closes.", "dim")
 

@@ -283,6 +283,7 @@ so the dashboard shows data immediately and works offline.
 | c     | check CVEs now (fetch + check-kernel-fix) |
 | b     | backport (pre-filled on a CVE row)       |
 | S     | settings                                 |
+| D     | doctor: check the setup                  |
 | x     | delete topic or journal entry            |
 | q     | quit                                     |
 
@@ -302,6 +303,33 @@ to see the counts first.
 - Git fixes go into a `gitfixes` table. The old login key is not imported.
 
 Running the import again only adds what is new.
+
+## When something doesn't work
+
+- **`dashboard doctor`** (or `D` in the TUI) checks everything the dashboard
+  depends on and says what to do about each problem:
+  - the config file;
+  - Bugzilla, Jira and Ollama logins;
+  - osc credentials;
+  - whether the kernel git server resolves (VPN);
+  - an ssh-agent for passphrase-protected keys;
+  - the upstream clone and its base tag;
+  - `check-kernel-fix` and alt-lookup;
+  - the tools: patch, make, gcc, quilt, rapidquilt, tig and the diff viewer;
+  - free space for the scratch trees.
+
+  The quick part runs at startup and only speaks up when something's wrong.
+- **Log file:** `~/.local/state/dashboard/dashboard.log`. It records every
+  failed command with its output, every error or warning shown, crashed
+  background tasks with tracebacks, and the doctor's findings.
+- **Config problems** (a syntax error, a wrong type) don't stop the dashboard.
+  The affected settings fall back to their defaults and the problems are shown
+  at startup. When the settings screen saves over a file it couldn't read, it
+  first keeps a copy as `config.toml.broken`.
+- **Two dashboards at once:** the second one warns at startup, and a backport
+  to a branch another dashboard is already working on is refused.
+- **Background tasks never close the app:** errors are shown and logged
+  instead.
 
 ## Tests
 

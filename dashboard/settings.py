@@ -124,7 +124,19 @@ def kind(section: Section, key: str) -> type:
 
 
 def read_raw(path: Path) -> dict:
-    return tomllib.loads(path.read_text()) if path.exists() else {}
+    """The file's tables; a broken file reads as empty (load_config reports it)."""
+    try:
+        return tomllib.loads(path.read_text()) if path.exists() else {}
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return {}
+
+
+def readable(path: Path) -> bool:
+    try:
+        tomllib.loads(path.read_text())
+        return True
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return False
 
 
 def form_values(path: Path) -> dict[str, dict]:
@@ -224,7 +236,12 @@ def render_toml(data: dict[str, dict]) -> str:
 
 
 def save(path: Path, values: dict[str, dict]) -> None:
-    """Write ``values`` (typed, per section) to ``path``, keeping keys the form doesn't manage."""
+    """Write ``values`` (typed, per section) to ``path``, keeping keys the form doesn't manage.
+
+    A file that can't be parsed is kept as <name>.broken first, so nothing in it is lost.
+    """
+    if path.exists() and not readable(path):
+        shutil.copyfile(path, path.with_name(path.name + ".broken"))
     data = read_raw(path)
     for section in SECTIONS:
         table = data.setdefault(section.name, {})
