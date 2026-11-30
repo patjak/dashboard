@@ -26,15 +26,16 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from dashboard import locks, logs
+from dashboard import askpass, locks, logs
 from dashboard.config import STATE_DIR, KernelConfig, OllamaConfig
-from dashboard.sources import SourceError
-from dashboard.sources.kernel import GIT_ENV, CheckResult, error_text, git_locked, parse_check
+from dashboard.sources import SourceError, kill_tree
+from dashboard.sources.kernel import CheckResult, error_text, git_locked, parse_check
 
 BLACKLIST_REASONS = ("comment fixes", "documentation fixes", "not applicable", "config disabled",
                      "Will be unblacklisted by DRM backport")
@@ -42,6 +43,14 @@ BLACKLIST_REASONS = ("comment fixes", "documentation fixes", "not applicable", "
 
 class BackportError(SourceError):
     """Setting up the branch failed; nothing was backported."""
+
+
+class BackportAborted(BackportError):
+    """The user backed out; the patch being worked on is undone."""
+
+
+# What a question dialog answers when the user presses Esc: "get me out of here".
+ABORT = "\x1b"
 
 
 class Ui(Protocol):
@@ -79,15 +88,18 @@ async def run(cwd: Path, *args: str, timeout: float = 600) -> tuple[int, str]:
     """Run a command; return (exit code, stdout + stderr)."""
     # No controlling terminal: a tool asking for a password (osc, ssh) must fail, not read the TUI's keys.
     proc = await asyncio.create_subprocess_exec(
-        *args, cwd=cwd, env={**os.environ, **GIT_ENV}, stdin=asyncio.subprocess.DEVNULL,
+        *args, cwd=cwd, env={**os.environ, **askpass.ssh_env()}, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True,
     )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
-        proc.kill()
+        kill_tree(proc)
         logs.command_failed(args, 124, "timed out", cwd)
         return 124, f"{args[0]} timed out after {timeout:.0f}s"
+    except asyncio.CancelledError:  # the backport was aborted
+        kill_tree(proc)
+        raise
     text = out.decode(errors="replace")
     if proc.returncode not in (0, 1):  # 1 is "no match" for git grep and friends
         logs.command_failed(args, proc.returncode, text, cwd)
@@ -230,6 +242,9 @@ class Backporter:
         self.transport = transport  # for tests: a fake Ollama
         self._known: tuple[set[str], set[str]] | None = None
         self._siblings: dict[str, list[str]] = {}
+        self.current: str | None = None  # patch inserted in the worktree, not committed yet
+        self.current_sha = ""
+        self.outcomes: list[Outcome] = []
         self._lock: int | None = None
         self.transcript_dir = STATE_DIR / "transcripts"
         self.last_transcript: Path | None = None
@@ -253,6 +268,7 @@ class Backporter:
             self.signature = f"{name} <{email}>" if name and email else ""
         if self.fetch:
             self.ui.log("git fetch origin…", "dim")
+            await askpass.ensure_ssh_agent(lambda text: self.ui.log(f"  {text}", "dim"))
             code, out = await run(repo, "git", "fetch", "--quiet", "origin", timeout=900)
             if code != 0:
                 self.ui.log(f"fetch failed, using refs from the last fetch: {out.strip()[-200:]}", "yellow")
@@ -298,7 +314,7 @@ class Backporter:
             self.ui.log(f"    {line}", "yellow")
         choices = [("v", "view the changes"), ("r", "reset the worktree (discards them)"), ("q", "quit")]
         while True:
-            key = await self.ui.ask("The work branch's worktree isn't clean", choices, "q")
+            key = await self.ask("The work branch's worktree isn't clean", choices, "q")
             if key == "v":
                 diff = (await run(self.worktree, "git", "diff", "HEAD"))[1]
                 untracked = (await run(self.worktree, "git", "ls-files", "--others", "--exclude-standard"))[1]
@@ -306,7 +322,7 @@ class Backporter:
                                    + (f"\nuntracked files:\n{untracked}" if untracked.strip() else ""))
                 continue
             if key == "r":
-                sure = await self.ui.ask(f"Discard all uncommitted changes in {self.worktree}?",
+                sure = await self.ask(f"Discard all uncommitted changes in {self.worktree}?",
                                          [("y", "yes, discard them"), ("n", "no")], "n")
                 if sure != "y":
                     continue
@@ -369,7 +385,7 @@ class Backporter:
                 args = [str(tool), sha] + ([] if self.cfg.alt_scan else ["--no-scan"])
                 # It must run in the main checkout: its database is in that .git directory.
                 proc = await asyncio.create_subprocess_exec(
-                    *args, cwd=self.cfg.path, env={**os.environ, **GIT_ENV, "LINUX_GIT": str(self.linux)},
+                    *args, cwd=self.cfg.path, env={**os.environ, **askpass.ssh_env(), "LINUX_GIT": str(self.linux)},
                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
                     start_new_session=True)
                 out, _ = await proc.communicate()
@@ -528,8 +544,10 @@ class Backporter:
             reason = "not applicable"
         else:
             choices = [(str(i), r) for i, r in enumerate(BLACKLIST_REASONS, 1)] + [("o", "other…")]
-            key = await self.ui.ask(f"Blacklist reason for {sha[:12]}", choices, "3")
-            reason = (await self.ui.text("Reason:")).strip() if key == "o" else BLACKLIST_REASONS[int(key) - 1]
+            reason = ""
+            while not reason:  # "other" with no text (or Esc) goes back to the list
+                key = await self.ask(f"Blacklist reason for {sha[:12]}", choices, "3")
+                reason = (await self.text("Reason:")).strip() if key == "o" else BLACKLIST_REASONS[int(key) - 1]
         reason = f"{self.cve} {reason}".strip() if self.refs != "git-fixes" else reason
         path = self.worktree / "blacklist.conf"
         text = path.read_text()
@@ -556,9 +574,39 @@ class Backporter:
 
     # Driving it
 
+    # Questions, with a way out
+
+    async def ask(self, question: str, choices: list[tuple[str, str]], default: str) -> str:
+        """Ask via the UI; Esc (ABORT) offers to abort the whole backport, else asks again."""
+        while True:
+            key = await self.ui.ask(question, choices, default)
+            if key != ABORT:
+                return key
+            sure = await self.ui.ask("Abort the backport? The patch being worked on is undone; commits "
+                                     "already made stay.", [("n", "no, go back"), ("y", "yes, abort")], "n")
+            if sure == "y":
+                raise BackportAborted("aborted")
+
+    async def text(self, question: str) -> str:
+        answer = await self.ui.text(question)
+        return "" if answer in (None, ABORT) else answer
+
+    async def undo_current(self) -> None:
+        """Take the patch being worked on (inserted, not committed) back out of the worktree."""
+        name, self.current = self.current, None
+        if name and self.worktree is not None:
+            await self.undo(name)
+
     async def backport(self, refs_or_shas: list[str]) -> list[Outcome]:
         try:
             return await self._backport(refs_or_shas)
+        except BackportAborted:
+            await self.undo_current()
+            self.ui.log("\nAborted. The patch being worked on was undone; commits made before stay.", "bold yellow")
+            return self.outcomes + [Outcome(self.current_sha, "", "aborted")]
+        except asyncio.CancelledError:  # stopped from outside (Esc while busy, Ctrl-C)
+            await self.undo_current()
+            raise
         finally:
             self.close()  # the branch is free again, however the run ended
             self.clean_scratch()
@@ -579,13 +627,16 @@ class Backporter:
         if self.worktree is None or self._lock is None:
             await self.prepare()
         outcomes: list[Outcome] = []
+        self.outcomes = outcomes
         queue = list(refs_or_shas)
         done = 0
         while queue:
             ref = queue.pop(0)
             done += 1
             self.ui.log(f"\n({done}/{done + len(queue)}) {ref}", "bold")
+            self.current_sha = ref
             outcome = await self.one(ref)
+            self.current = None  # whatever happened to the patch was deliberate
             outcomes.append(outcome)
             style = {"committed": "bold green", "alt-commit": "bold green", "blacklisted": "yellow",
                      "kept": "bold yellow", "failed": "bold red", "adapted": "bold green"}.get(outcome.result, "dim")
@@ -617,7 +668,7 @@ class Backporter:
                 return Outcome(sha, subject, "already", f"its sibling {source[:12]} is blacklisted")
             self.ui.log(f"  It is a sibling (cherry-pick/duplicate) of {source[:12]}, which SUSE has in {path}.",
                         "green")
-            key = "u" if self.assume_yes else await self.ui.ask(
+            key = "u" if self.assume_yes else await self.ask(
                 f"Add {sha[:12]} as Alt-commit to that patch?", [("u", "add Alt-commit"), ("s", "skip")], "u")
             if key == "u":
                 await self.use_alt_commit(path, sha)
@@ -632,6 +683,7 @@ class Backporter:
             return Outcome(sha, subject, "failed", "not in any mainline tag yet; give the Patch-mainline value")
 
         name = await self.make_patch(sha, mainline)
+        self.current = name  # undone if the run is aborted from here on
         code, out = await run(self.worktree, "./scripts/git_sort/series_insert", f"patches.suse/{name}")
         if code != 0:
             await self.undo(name)
@@ -675,7 +727,7 @@ class Backporter:
             if not check.own_ok and (alt := await self.find_alt_commit(sha, subject)):
                 path, other = alt
                 self.ui.log(f"  {path} has the identical change from {other[:12]}.", "green")
-                key = "u" if self.assume_yes else await self.ui.ask(
+                key = "u" if self.assume_yes else await self.ask(
                     "Add it as Alt-commit to that patch?", [("u", "use Alt-commit"), ("s", "skip")], "u")
                 await self.undo(name)
                 if key == "u":
@@ -697,7 +749,7 @@ class Backporter:
             if self.assume_yes:
                 key = "y" if check.applies and not compile_errors else "s"
             else:
-                key = await self.ui.ask(f"{sha[:12]} {subject}", choices, default)
+                key = await self.ask(f"{sha[:12]} {subject}", choices, default)
             if key == "v":
                 await self.view(sha, name)
                 continue
@@ -859,7 +911,7 @@ class Backporter:
             choices = [("c", "commit"), ("v", "view"), ("s", "side by side"), ("q", "ask about it"),
                        ("e", "edit by hand"), ("r", "retry with a hint"), ("d", "discard")]
             while True:
-                key = await self.ui.ask("Use the adapted patch?", choices, "v")
+                key = await self.ask("Use the adapted patch?", choices, "v")
                 if key == "q":
                     await self.ask_about(session)
                     continue
@@ -885,7 +937,7 @@ class Backporter:
                                f"adapted patches.suse/{name} is in {self.worktree}; review, fix and commit it "
                                "with ./scripts/log")
             if key == "r":
-                hint = (await self.ui.text("Hint for the next try:")).strip()
+                hint = (await self.text("Hint for the next try:")).strip()
                 continue
             patch_path.write_text(original)
             return None
@@ -899,7 +951,7 @@ class Backporter:
         views = [("2", "fix in both kernels: upstream with the fix | SUSE with the adapted patch"),
                  ("1", "patch vs patch: upstream patch | adapted patch"),
                  ("3", "what it does to SUSE: SUSE before | SUSE after"), ("b", "back")]
-        view = await self.ui.ask("Compare side by side", views, "2")
+        view = await self.ask("Compare side by side", views, "2")
         if view == "b":
             return
         root = self.scratch / "side-by-side"
@@ -912,7 +964,7 @@ class Backporter:
             sides = ("upstream-fix", "suse-adapted") if view == "2" else ("suse-before", "suse-after")
         if len(pairs) > 1:
             files = [(str(i), path) for i, (path, _, _) in enumerate(pairs, 1)]
-            key = await self.ui.ask("Which file?", files + [("a", "all, one after another")], "1")
+            key = await self.ask("Which file?", files + [("a", "all, one after another")], "1")
             if key != "a":
                 pairs = [pairs[int(key) - 1]]
         for path, left_src, right_src in pairs:
@@ -938,7 +990,7 @@ class Backporter:
     async def ask_about(self, session) -> None:
         """Questions about the backport, answered in the assistant's own conversation."""
         while True:
-            question = (await self.ui.text("Ask about this backport (empty line to continue):")).strip()
+            question = (await self.text("Ask about this backport (empty line to continue):")).strip()
             if not question:
                 return
             self.ui.log(f"  you: {question}", "bold cyan")
@@ -1031,7 +1083,7 @@ def viewer_command(viewer: str) -> list[str] | None:
 
 
 def diff_command(template: str, left: Path, right: Path) -> list[str] | None:
-    """The diff viewer for two files, from a template like "nvim -d -R {left} {right}"."""
+    """The side-by-side viewer for two files, from a template like "nvim -R -O {left} {right}"."""
     argv = shlex.split(template or "")
     if not argv or not shutil.which(argv[0]):
         return None
@@ -1047,28 +1099,17 @@ def run_command(argv: list[str]) -> bool:
         return False
 
 
-def side_by_side_text(left: str, right: str, width: int = 160, context: int = 3) -> str:
-    """A `diff -y`-style rendering of the changed regions, for when there is no diff viewer."""
-    import difflib
-
+def side_by_side_text(left: str, right: str, width: int = 160) -> str:
+    """Both files as they are, in two columns (line n next to line n; nothing inserted to align
+    them), for when there is no viewer."""
     a, b = left.splitlines(), right.splitlines()
-    col = max(20, (width - 7) // 2)
+    col = max(20, (width - 3) // 2)
 
     def cell(lines: list[str], i: int) -> str:
-        text = lines[i].expandtabs(4) if 0 <= i < len(lines) else ""
+        text = lines[i].expandtabs(4) if i < len(lines) else ""
         return (text[:col - 1] + "…") if len(text) > col else text.ljust(col)
 
-    out = []
-    for group in difflib.SequenceMatcher(None, a, b, autojunk=False).get_grouped_opcodes(context):
-        out.append(f"{'@@ ' + str(group[0][1] + 1):<{col}}   @@ {group[0][3] + 1}")
-        for tag, i1, i2, j1, j2 in group:
-            for k in range(max(i2 - i1, j2 - j1)):
-                i, j = i1 + k if i1 + k < i2 else -1, j1 + k if j1 + k < j2 else -1
-                mark = {"equal": " ", "replace": "|", "delete": "<", "insert": ">"}[tag]
-                if tag == "replace" and (i < 0 or j < 0):
-                    mark = "<" if j < 0 else ">"
-                out.append(f"{cell(a, i)} {mark} {cell(b, j)}")
-    return "\n".join(out) if out else "(the two sides are identical)"
+    return "\n".join(f"{cell(a, i)} │ {cell(b, i)}".rstrip() for i in range(max(len(a), len(b))))
 
 
 def run_viewer(argv: list[str], text: str) -> bool:
@@ -1077,6 +1118,32 @@ def run_viewer(argv: list[str], text: str) -> bool:
         return subprocess.run(argv, input=text.encode()).returncode == 0
     except OSError:
         return False
+
+
+async def read_line(prompt: str) -> str:
+    """input() in a daemon thread: Ctrl-C can end the program while it waits (a pool thread
+    would keep it alive until Enter)."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def deliver(fn, value) -> None:
+        if not future.done():
+            fn(value)
+
+    def reader() -> None:
+        try:
+            line = input(prompt)
+        except BaseException as exc:  # EOFError, KeyboardInterrupt
+            result = (future.set_exception, exc)
+        else:
+            result = (future.set_result, line)
+        try:
+            loop.call_soon_threadsafe(deliver, *result)
+        except RuntimeError:  # the loop is gone: the program is ending
+            pass
+
+    threading.Thread(target=reader, daemon=True).start()
+    return await future
 
 
 class ConsoleUi:
@@ -1096,13 +1163,13 @@ class ConsoleUi:
         keys = {k for k, _ in choices}
         prompt = ", ".join(f"({k}) {label}" for k, label in choices)
         while True:
-            answer = (await asyncio.to_thread(input, f"{question}\n  {prompt} [{default}]: ")).strip().lower()
+            answer = (await read_line(f"{question}\n  {prompt} [{default}] (Ctrl-C aborts): ")).strip().lower()
             answer = answer or default
             if answer in keys:
                 return answer
 
     async def text(self, question: str) -> str:
-        return await asyncio.to_thread(input, f"{question} ")
+        return await read_line(f"{question} ")
 
     async def view(self, title: str, text: str) -> None:
         import pydoc

@@ -209,3 +209,38 @@ def test_cve_check_shows_progress(dashboard, tmp_path, monkeypatch):
             assert "⟳" not in str(app.query_one(TabbedContent).get_tab("cves").label)
 
     asyncio.run(run())
+
+
+def test_choice_and_confirm_lists():
+    from textual.app import App
+    from textual.widgets import OptionList
+
+    from dashboard.screens import ChoiceScreen, ConfirmScreen
+
+    app = App()
+    results = []
+
+    async def run():
+        async with app.run_test(size=(120, 30)) as pilot:
+            choices = [("1", "drivers/accel/amdxdna/aie2_error.c"), ("2", "drivers/accel/amdxdna/aie2_message.c"),
+                       ("3", "drivers/accel/amdxdna/aie2_pci.c")]
+            app.push_screen(ChoiceScreen("Which file?", choices, "2"), results.append)
+            await pilot.pause()
+            options = app.screen.query_one(OptionList)
+            assert options.option_count == 3 and options.highlighted == 1  # the default
+            assert app.screen.styles.align_horizontal == "center"  # not stuck in a corner
+            await pilot.press("down", "enter")  # arrows and Enter
+            app.push_screen(ChoiceScreen("Again?", choices, "1"), results.append)
+            await pilot.pause()
+            await pilot.press("2")  # a key picks directly
+            app.push_screen(ConfirmScreen("Delete it?"), results.append)
+            await pilot.pause()
+            assert app.screen.query_one(OptionList).highlighted == 0  # "No" first
+            await pilot.press("enter")
+            app.push_screen(ConfirmScreen("Delete it?"), results.append)
+            await pilot.pause()
+            await pilot.press("y")
+            await pilot.pause()
+
+    asyncio.run(run())
+    assert results == ["3", "2", False, True]

@@ -72,7 +72,7 @@ rapid = true             # sequence-patch --rapid (rapidquilt); --fast with patc
 # signature = ""        # Acked-by line; defaults to the repo's git user.name <user.email>
 compile = true           # build the touched .c files of each backport (seconds after the first)
 viewer = "tig"           # how patches are shown (piped in, like `tig < patch`); empty: built-in
-diff_viewer = "nvim -d -R {left} {right}"   # side-by-side comparison of an AI suggestion; empty: built-in
+diff_viewer = "nvim -R -O {left} {right}"   # side-by-side comparison of an AI suggestion; empty: built-in
 alt_scan = true          # let alt-lookup build/refresh its database (weekly; a full scan is ~30 s)
 
 [ollama]
@@ -155,7 +155,7 @@ class KernelConfig:
     signature: str = ""  # Acked-by; default "git user.name <user.email>" of the repo
     compile: bool = True  # build the touched objects of every backport that applies
     viewer: str = "tig"  # shows patches (text on stdin); empty: the built-in viewer
-    diff_viewer: str = "nvim -d -R {left} {right}"  # side by side; empty: a built-in two-column view
+    diff_viewer: str = "nvim -R -O {left} {right}"  # side by side, as they are; empty: a built-in two-column view
     alt_scan: bool = True  # let scripts/alt-commits/alt-lookup build/update its database (a full scan is ~30 s)
 
     @property

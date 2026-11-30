@@ -14,10 +14,12 @@ from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
+import httpx
+
 from dashboard import logs
 from dashboard.config import ObsConfig
 from dashboard.models import Activity, Item, package_label, parse_time
-from dashboard.sources import SourceError
+from dashboard.sources import SourceError, kill_tree
 
 FAILED_CODES = {"failed", "unresolvable", "broken"}
 # Limit concurrent osc processes so we don't hammer the API.
@@ -31,7 +33,7 @@ def osc_error(out: bytes, err: bytes, code: int) -> str:
     """A readable message for a failed osc call."""
     text = (out + b"\n" + err).decode(errors="replace")
     if "Password required" in text or "EOFError" in text:
-        return ("OBS: osc needs your password (stored credentials expired?). "
+        return (f"OBS: {NEEDS_PASSWORD} (stored credentials expired?). "
                 "Run `osc api /about` in a terminal once, then refresh (r).")
     lines = err.decode(errors="replace").strip().splitlines()
     return f"OBS: {lines[-1] if lines else f'osc exited with {code}'}"
@@ -52,13 +54,57 @@ async def osc_api(apiurl: str, path: str) -> ET.Element:
     try:
         out, err = await asyncio.wait_for(proc.communicate(), OSC_TIMEOUT)
     except asyncio.TimeoutError:
-        proc.kill()
+        kill_tree(proc)
         raise SourceError(f"OBS: osc didn't answer within {OSC_TIMEOUT}s") from None
+    except asyncio.CancelledError:
+        kill_tree(proc)
+        raise
     if proc.returncode != 0:
         logs.command_failed(["osc", "-A", apiurl, "api", path], proc.returncode,
                             (out + b"\n" + err).decode(errors="replace"))
         raise SourceError(osc_error(out, err, proc.returncode))
     return ET.fromstring(out)
+
+
+NEEDS_PASSWORD = "osc needs your password"
+
+
+async def store_password(cfg: ObsConfig, password: str) -> None:
+    """Give osc its password again (after its stored credentials expired), from a dialog.
+
+    The password is checked against the API first, so a typo doesn't end up stored. Then
+    osc gets it on stdin, the way it would read it from a terminal: its keyring backend
+    stores it. Raises SourceError with what went wrong.
+    """
+    async with httpx.AsyncClient(timeout=30) as client:
+        try:
+            resp = await client.get(f"{cfg.apiurl.rstrip('/')}/person/{quote(cfg.user)}",
+                                    auth=(cfg.user, password))
+        except httpx.TransportError as exc:
+            raise SourceError(f"OBS: couldn't check the password: {exc}") from exc
+    if resp.status_code == 401:
+        raise SourceError("OBS: that password was not accepted")
+    if resp.is_error:
+        raise SourceError(f"OBS: checking the password failed (HTTP {resp.status_code})")
+    proc = await asyncio.create_subprocess_exec(
+        "osc", "-A", cfg.apiurl, "api", "/about",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate((password + "\n").encode()), OSC_TIMEOUT)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        kill_tree(proc)
+        raise
+    if proc.returncode != 0:
+        raise SourceError(osc_error(out, err, proc.returncode))
+    try:
+        await osc_api(cfg.apiurl, "/about")  # does osc keep it?
+    except SourceError as exc:
+        if NEEDS_PASSWORD in str(exc):
+            raise SourceError("OBS: osc accepted the password but doesn't keep it; check credentials_mgr_class "
+                              "in your oscrc") from None
+        raise
 
 
 def parse_maintained(root: ET.Element) -> list[tuple[str, str]]:

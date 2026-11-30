@@ -83,7 +83,7 @@ SECTIONS = (
         Setting("viewer", "Patch viewer", "Command the patch text is piped into, e.g. tig (syntax highlighting) "
                 "or less -R. Empty: the built-in viewer."),
         Setting("diff_viewer", "Side-by-side viewer", "Compares an AI suggestion with the original. {left} and "
-                "{right} are the two files, e.g. nvim -d -R {left} {right}, vimdiff, meld. Empty: built-in."),
+                "{right} are the two files, e.g. nvim -R -O {left} {right} (as they are), nvim -d -R {left} {right} (aligned diff), meld. Empty: built-in."),
         Setting("alt_scan", "Let alt-lookup scan", "scripts/alt-commits/alt-lookup finds cherry-picks and "
                 "duplicates. On: it builds/refreshes its database when needed (~30 s). Off: --no-scan."),
     ), help="CVEs come from the open Bugzilla bugs assigned to you. The backport helper never pushes."),

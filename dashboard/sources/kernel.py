@@ -24,28 +24,30 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from dashboard import logs
+from dashboard import askpass, logs
 from dashboard.config import KernelConfig
 from dashboard.models import Item
-from dashboard.sources import SourceError
+from dashboard.sources import SourceError, kill_tree
 
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,}\b")
 # Batch mode: fail instead of hanging on a password or host key prompt.
-GIT_ENV = {"GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=20", "GIT_TERMINAL_PROMPT": "0"}
 
 
 async def run_full(cfg: KernelConfig, *args: str, timeout: float = 120) -> tuple[int, str, str]:
     """(exit code, stdout, stderr); exit code 124 on timeout."""
     # No controlling terminal: a tool asking for a password (osc, ssh) must fail, not read the TUI's keys.
     proc = await asyncio.create_subprocess_exec(
-        *args, cwd=cfg.path, env={**os.environ, **GIT_ENV},
+        *args, cwd=cfg.path, env={**os.environ, **askpass.ssh_env()},
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.CancelledError:
+        kill_tree(proc)
+        raise
     except asyncio.TimeoutError:
-        proc.kill()
+        kill_tree(proc)
         logs.command_failed(args, 124, "timed out", cfg.path)
         return 124, "", f"timed out after {timeout:.0f}s"
     out_text, err_text = out.decode(errors="replace"), err.decode(errors="replace")
@@ -174,9 +176,10 @@ def fetch_problem(err: str, code: int) -> str:
     elif "Could not resolve hostname" in err or "Name or service not known" in err:
         reason = "can't resolve the git server's name: is the VPN up?"
     elif "Permission denied" in err or "publickey" in err:
-        reason = ("ssh couldn't authenticate. A passphrase-protected key needs an ssh-agent "
-                  "(eval $(ssh-agent); ssh-add) in the environment the dashboard starts from; "
-                  "the dashboard can't ask for passphrases")
+        reason = ("ssh couldn't authenticate: the key's passphrase was cancelled or wrong; check again (c) "
+                  "to be asked again" if askpass.active() else
+                  "ssh couldn't authenticate. A passphrase-protected key needs an ssh-agent "
+                  "(eval $(ssh-agent); ssh-add) here; the TUI asks for the passphrase itself")
     elif "Connection timed out" in err or "Connection refused" in err or "No route to host" in err:
         reason = "can't reach the git server: is the VPN up?"
     elif "Host key verification failed" in err:
@@ -286,6 +289,7 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
     errors: list[str] = []
     if cfg.fetch:
         say("git fetch origin…")
+        await askpass.ensure_ssh_agent()  # asks for the key's passphrase once, in the dashboard
         try:
             await fetch_origin(cfg)
         except SourceError as exc:

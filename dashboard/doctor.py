@@ -16,9 +16,10 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from dashboard import settings
+from dashboard import askpass, settings
 from dashboard.backport import scratch_root
 from dashboard.config import Config
+from dashboard.sources import kill_tree
 
 SYMBOLS = {"ok": "✓", "warn": "!", "fail": "✗"}
 CHECK_TIMEOUT = 30  # seconds per check
@@ -43,8 +44,10 @@ async def _run(*args: str, cwd: Path | None = None, timeout: float = 20) -> tupl
         return 127, str(exc)
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        kill_tree(proc)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return 124, "timed out"
     return proc.returncode, out.decode(errors="replace")
 
@@ -155,7 +158,7 @@ async def check_kernel(config: Config) -> list[Finding]:
 
 
 async def check_ssh() -> list[Finding]:
-    """Can ssh use a key without asking? The dashboard can't type passphrases."""
+    """Can ssh use a key? In the TUI the dashboard asks for passphrases; elsewhere it can't."""
     code, _ = await _run("ssh-add", "-l") if shutil.which("ssh-add") else (2, "")
     if code == 0:
         return [Finding("ssh", "ok", "ssh-agent has keys")]
@@ -165,11 +168,14 @@ async def check_ssh() -> list[Finding]:
         c, _ = await _run("ssh-keygen", "-y", "-P", "", "-f", str(key))
         if c != 0:
             locked.append(key.name)
+    if locked and len(locked) == len(keys) and askpass.active():
+        return [Finding("ssh", "ok", f"{', '.join(locked)} needs a passphrase; the dashboard asks for it "
+                                     "once, at the first git fetch")]
     if locked and len(locked) == len(keys):
         why = "no ssh-agent is running" if code == 2 else "the ssh-agent has no keys"
         needs = "needs" if len(locked) == 1 else "need"
         return [Finding("ssh", "fail", f"{why} and {', '.join(locked)} {needs} a passphrase: git fetch will fail. "
-                                       "Start one before the dashboard: eval $(ssh-agent); ssh-add")]
+                                       "Start one first (eval $(ssh-agent); ssh-add), or use the TUI, which asks for it")]
     return [Finding("ssh", "ok", "an ssh key without passphrase is available")]
 
 

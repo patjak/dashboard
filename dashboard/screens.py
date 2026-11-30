@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from rich.text import Text
 from textual import work
 from textual.app import ComposeResult
@@ -9,8 +11,10 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
-    Button, Footer, Input, Label, RadioButton, RadioSet, RichLog, Static, Switch, TabbedContent, TabPane, TextArea,
+    Button, Footer, Input, Label, OptionList, RadioButton, RadioSet, RichLog, Static, Switch, TabbedContent, TabPane,
+    TextArea,
 )
+from textual.widgets.option_list import Option
 
 from dashboard import backport, logs, report, settings
 from dashboard.config import Config
@@ -20,6 +24,17 @@ from dashboard.store import Store
 DIALOG_CSS = """
 ModalScreen {
     align: center middle;
+}
+.dialog OptionList, .dialog OptionList:focus {
+    height: auto;
+    max-height: 20;
+    margin-top: 1;
+    border: none;
+    padding: 0;
+}
+.dialog .hint {
+    color: $text-muted;
+    margin-top: 1;
 }
 .dialog {
     width: 80%;
@@ -47,6 +62,7 @@ ModalScreen {
 class TopicScreen(ModalScreen[tuple[str, str] | None]):
     """Create or edit a topic. Dismisses with (title, notes) or None."""
 
+    SCOPED_CSS = False  # so the centring rule applies to the screen itself
     DEFAULT_CSS = DIALOG_CSS
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
@@ -90,6 +106,7 @@ class TopicScreen(ModalScreen[tuple[str, str] | None]):
 class NoteScreen(ModalScreen[str | None]):
     """Edit the local note attached to a remote item."""
 
+    SCOPED_CSS = False  # so the centring rule applies to the screen itself
     DEFAULT_CSS = DIALOG_CSS
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
@@ -123,6 +140,9 @@ class NoteScreen(ModalScreen[str | None]):
 
 
 class ConfirmScreen(ModalScreen[bool]):
+    """Yes/no as a short list; "No" is highlighted. y, n and Esc work directly."""
+
+    SCOPED_CSS = False  # so the centring rule applies to the screen itself
     DEFAULT_CSS = DIALOG_CSS
     BINDINGS = [
         Binding("escape,n", "answer(False)", "No"),
@@ -136,12 +156,16 @@ class ConfirmScreen(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
             yield Label(self.question)
-            with Horizontal(classes="buttons"):
-                yield Button("No", id="no")
-                yield Button("Yes", variant="error", id="yes")
+            yield OptionList(Option("(n) No", id="no"), Option("(y) Yes", id="yes"))
+            yield Label("↑↓ and Enter, or press the key", classes="hint")
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(event.button.id == "yes")
+    def on_mount(self) -> None:
+        self.query_one(OptionList).highlighted = 0
+        self.query_one(OptionList).focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self.dismiss(event.option.id == "yes")
 
     def action_answer(self, answer: bool) -> None:
         self.dismiss(answer)
@@ -150,6 +174,7 @@ class ConfirmScreen(ModalScreen[bool]):
 class JournalScreen(ModalScreen[tuple[str, str] | None]):
     """Log a piece of work. Dismisses with (text, rating) or None."""
 
+    SCOPED_CSS = False  # so the centring rule applies to the screen itself
     DEFAULT_CSS = DIALOG_CSS + """
     JournalScreen RadioSet {
         layout: horizontal;
@@ -199,6 +224,7 @@ class JournalScreen(ModalScreen[tuple[str, str] | None]):
 class PeriodScreen(ModalScreen[report.Period | None]):
     """Ask which weeks the report should cover."""
 
+    SCOPED_CSS = False  # so the centring rule applies to the screen itself
     DEFAULT_CSS = DIALOG_CSS
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
@@ -467,17 +493,15 @@ class SettingsScreen(Screen[bool]):
 
 
 class ChoiceScreen(ModalScreen[str]):
-    """A question with one key per answer; dismisses with the chosen key."""
+    """A question with a list of answers, one per line; dismisses with the chosen key.
 
-    DEFAULT_CSS = DIALOG_CSS + """
-    ChoiceScreen .choices {
-        height: auto;
-        margin-top: 1;
-    }
-    ChoiceScreen .choices Button {
-        margin-right: 1;
-    }
+    ↑/↓ and Enter pick one, and each answer's key picks it directly. The default is
+    highlighted.
     """
+
+    SCOPED_CSS = False  # so the centring rule applies to the screen itself
+    DEFAULT_CSS = DIALOG_CSS
+    BINDINGS = [Binding("escape", "back_out", "Abort")]
 
     def __init__(self, question: str, choices: list[tuple[str, str]], default: str):
         super().__init__()
@@ -488,16 +512,21 @@ class ChoiceScreen(ModalScreen[str]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
             yield Label(self.question)
-            with Horizontal(classes="choices"):
-                for key, label in self.choices:
-                    yield Button(f"({key}) {label}", id=f"choice-{key}",
-                                 variant="primary" if key == self.default else "default")
+            yield OptionList(*(Option(f"({key}) {label}", id=key) for key, label in self.choices))
+            yield Label("↑↓ and Enter, or press the key; Esc to abort", classes="hint")
 
     def on_mount(self) -> None:
-        self.query_one(f"#choice-{self.default}", Button).focus()
+        options = self.query_one(OptionList)
+        keys = [key for key, _ in self.choices]
+        options.highlighted = keys.index(self.default) if self.default in keys else 0
+        options.focus()
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(event.button.id.removeprefix("choice-"))
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self.dismiss(event.option.id)
+
+    def action_back_out(self) -> None:
+        self.dismiss(backport.ABORT)  # the backport asks whether to abort
 
     def on_key(self, event) -> None:
         if event.character and any(event.character == k for k, _ in self.choices):
@@ -505,8 +534,41 @@ class ChoiceScreen(ModalScreen[str]):
             self.dismiss(event.character)
 
 
-class TextScreen(ModalScreen[str]):
+class PasswordScreen(ModalScreen[str | None]):
+    """A passphrase or password, asked for by ssh, git or osc. Dismisses with it, or None."""
+
+    SCOPED_CSS = False  # so the centring rule applies to the screen itself
     DEFAULT_CSS = DIALOG_CSS
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, prompt: str, secret: bool = True, why: str = ""):
+        super().__init__()
+        self.prompt = prompt
+        self.secret = secret
+        self.why = why
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            if self.why:
+                yield Label(self.why, classes="hint")
+            yield Label(self.prompt)
+            yield Input(password=self.secret, id="secret")
+            yield Label("Enter sends it, Esc cancels. The dashboard doesn't store or log it.", classes="hint")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class TextScreen(ModalScreen[str]):
+    SCOPED_CSS = False  # so the centring rule applies to the screen itself
+    DEFAULT_CSS = DIALOG_CSS
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def action_cancel(self) -> None:
+        self.dismiss("")
 
     def __init__(self, question: str):
         super().__init__()
@@ -553,6 +615,7 @@ class ViewScreen(ModalScreen[None]):
 class BackportDialog(ModalScreen[dict | None]):
     """What to backport where. Dismisses with {branch, commits, refs, mainline} or None."""
 
+    SCOPED_CSS = False  # so the centring rule applies to the screen itself
     DEFAULT_CSS = DIALOG_CSS
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
@@ -671,7 +734,7 @@ class BackportScreen(Screen):
         height: 1fr;
     }
     """
-    BINDINGS = [Binding("escape", "close", "Close")]
+    BINDINGS = [Binding("escape", "close", "Close / abort")]
 
     def __init__(self, config: Config, request: dict):
         super().__init__()
@@ -688,7 +751,7 @@ class BackportScreen(Screen):
 
     def on_mount(self) -> None:
         self.ui = ScreenUi(self, self.config.kernel.viewer, self.config.kernel.diff_viewer)
-        self.run_backport()
+        self.worker = self.run_backport()
 
     @work(exclusive=True, exit_on_error=False)
     async def run_backport(self) -> None:
@@ -705,6 +768,10 @@ class BackportScreen(Screen):
                 self.ui.log(line, "bold cyan")
         except backport.BackportError as exc:
             self.ui.log(str(exc), "bold red")
+        except asyncio.CancelledError:
+            self.ui.log("\nAborted. The patch being worked on was undone; commits made before stay.",
+                        "bold yellow")
+            raise
         except Exception as exc:  # keep the log readable instead of crashing the app
             logs.log.exception("backport failed")
             self.ui.log(f"{type(exc).__name__}: {exc}", "bold red")
@@ -714,7 +781,13 @@ class BackportScreen(Screen):
             self.ui.log("\nDone. Esc closes.", "dim")
 
     def action_close(self) -> None:
-        if self.running:
-            self.notify("Still working; use (a) abort at the next question to stop.", severity="warning")
+        if not self.running:
+            self.dismiss()
             return
-        self.dismiss()
+
+        def confirm(yes: bool | None) -> None:
+            if yes and self.running:
+                self.worker.cancel()  # stops the running step; the backport undoes its patch
+
+        self.app.push_screen(ConfirmScreen("Abort the backport? The running step is stopped and the patch "
+                                           "being worked on is undone; commits already made stay."), confirm)

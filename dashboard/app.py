@@ -16,12 +16,12 @@ from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.widgets import DataTable, Footer, Header, Static, TabbedContent, TabPane
 
-from dashboard import backport, doctor, legacy, locks, logs, report
+from dashboard import askpass, backport, doctor, legacy, locks, logs, report
 from dashboard.config import CONFIG_PATH, DATA_DIR, Config, load_config
 from dashboard.models import TOPIC_STATUSES, Item, JournalEntry, Topic, report_label
 from dashboard.screens import (
-    BackportDialog, BackportScreen, ConfirmScreen, JournalScreen, NoteScreen, PeriodScreen, ReportScreen,
-    SettingsScreen, TopicScreen, ViewScreen,
+    BackportDialog, BackportScreen, ConfirmScreen, JournalScreen, NoteScreen, PasswordScreen, PeriodScreen,
+    ReportScreen, SettingsScreen, TopicScreen, ViewScreen,
 )
 from dashboard.sources import SourceError, bugzilla, jira, kernel, obs
 from dashboard.store import Store
@@ -107,8 +107,10 @@ class Dashboard(App):
         Binding("7", "tab('journal')", "Journal", show=False),
     ]
 
-    def __init__(self, config: Config, store: Store, other_instance: str = ""):
+    def __init__(self, config: Config, store: Store, other_instance: str = "", prompts: bool = False):
         super().__init__()
+        self.prompts = prompts  # answer passphrase/password prompts of background commands
+        self.askpass: askpass.AskpassServer | None = None
         self.config = config
         self.store = store
         self.other_instance = other_instance  # pid of another running dashboard, if any
@@ -118,6 +120,7 @@ class Dashboard(App):
         self.cves_checked: datetime | None = None
         self.cve_problems: list[str] = []  # from the last check, shown on the CVEs tab until the next one
         self.refreshing: set[str] = set()  # sources whose refresh hasn't finished
+        self.obs_password_asked = False
 
     # Layout
 
@@ -140,7 +143,15 @@ class Dashboard(App):
         yield JobBar(id="jobs")
         yield Footer()
 
-    def on_mount(self) -> None:
+    async def on_mount(self) -> None:
+        # Background commands can't use the terminal; their passphrase prompts come here.
+        if self.prompts:
+            self.askpass = askpass.AskpassServer(self.ask_secret)
+            try:
+                await self.askpass.start()
+            except OSError as exc:
+                self.askpass = None
+                self.notify(f"Passphrase prompts won't work: {exc}", severity="warning")
         for table in self.query(DataTable):
             table.cursor_type = "row"
             table.zebra_stripes = True
@@ -166,6 +177,42 @@ class Dashboard(App):
         if self.other_instance:
             self.notify(f"Another dashboard is running (pid {self.other_instance}). Two at once can get in each "
                         "other's way; backports to the same branch are refused.", severity="warning", timeout=20)
+
+    async def on_unmount(self) -> None:
+        if self.askpass:
+            await self.askpass.stop()
+            askpass.stop_own_agent()
+
+    # Passphrases and passwords
+
+    async def ask_secret(self, prompt: str, why: str = "") -> str | None:
+        """Show a passphrase/password dialog; the answer, or None when cancelled."""
+        answer: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.push_screen(PasswordScreen(prompt, askpass.is_secret(prompt), why),
+                         lambda value: answer.done() or answer.set_result(value))
+        return await answer
+
+    @work(group="obs-password", exclusive=True, exit_on_error=False)
+    async def ask_obs_password(self) -> None:
+        cfg = self.config.obs
+        host = cfg.apiurl.split("://", 1)[-1].rstrip("/")
+        password = await self.ask_secret(f"Password for {cfg.user} on {host}:",
+                                         why="osc's stored OBS password has expired.")
+        if not password:
+            self.notify("Not asked again until you refresh (r).", title="OBS")
+            return
+        self.jobs.start("obs-password", "OBS", "checking the password…")
+        try:
+            await obs.store_password(cfg, password)
+        except SourceError as exc:
+            self.notify(str(exc), title="OBS", severity="error", timeout=20)
+            self.obs_password_asked = False  # ask again on the next refresh
+        else:
+            self.notify("osc has its password again.", title="OBS")
+            self.refreshing.add("obs")
+            self.refresh_source("obs")
+        finally:
+            self.jobs.finish("obs-password")
 
     # Doctor: is the setup in working order?
 
@@ -222,6 +269,7 @@ class Dashboard(App):
         return self.query_one("#jobs", JobBar)
 
     def action_refresh(self) -> None:
+        self.obs_password_asked = False  # a manual or periodic refresh may ask again
         enabled = [name for name in SOURCES if self.source_config(name).enabled]
         for name in SOURCES:
             self.state[name] = "refreshing…" if name in enabled else "off"
@@ -248,7 +296,12 @@ class Dashboard(App):
             items = await fetch(self.source_config(name))
         except SourceError as exc:
             self.state[name] = "error"
-            self.notify(str(exc), title=label, severity="error", timeout=10)
+            if name == "obs" and obs.NEEDS_PASSWORD in str(exc) and self.askpass:
+                if not self.obs_password_asked:
+                    self.obs_password_asked = True
+                    self.ask_obs_password()
+            else:
+                self.notify(str(exc), title=label, severity="error", timeout=10)
         except Exception as exc:  # network errors, bad responses, ...
             self.state[name] = "error"
             self.notify(f"{type(exc).__name__}: {exc}", title=label, severity="error", timeout=10)
@@ -927,7 +980,8 @@ def main() -> None:
         lock_path = args.db.parent / "dashboard.lock"
         lock = locks.try_lock(lock_path)
         try:
-            Dashboard(config, store, other_instance="" if lock is not None else locks.holder(lock_path) or "?").run()
+            Dashboard(config, store, other_instance="" if lock is not None else locks.holder(lock_path) or "?",
+                      prompts=True).run()
         finally:
             locks.release(lock)
     except Exception:

@@ -157,6 +157,17 @@ dashboard backport -b SL-16.0 --refs "CVE-… bsc#…" 960c4a8069bf [more hashes
   - **keep**: leave the patch in the worktree to fix by hand, and stop.
   - **skip** or **abort**.
 - `--yes` commits what applies and skips the rest.
+- **Questions** come as a list. Use ↑/↓ and Enter, or press an answer's key.
+- **Backing out:**
+  - Esc at any question asks "Abort the backport?" (the default is to go
+    back);
+  - Esc while a step runs (sequence-patch, a compile, the AI) asks the same
+    and then stops it, including everything it started;
+  - Ctrl-C does the same in `dashboard backport`.
+
+  Either way the patch being worked on is taken out of the worktree again.
+  Commits already made in the run stay, and so does a patch you chose to
+  keep for fixing by hand.
 - **view** pipes the patch into `viewer` (default `tig`, like `tig < patch`,
   for syntax highlighting). The TUI suspends while it runs. With no viewer
   installed, a built-in one is used.
@@ -205,8 +216,10 @@ The failure menu has two extra helpers:
     patch, then commit, edit by hand, retry with a hint, or discard.
     Nothing is committed without you.
   - **Side by side.** In the review, `(s) side by side` compares the suggestion
-    with the original in `diff_viewer` (default `nvim -d -R {left} {right}`,
-    read-only). There are three views:
+    with the original in `diff_viewer` (default `nvim -R -O {left} {right}`:
+    both files as they are, read-only, with no lines inserted to align them;
+    `nvim -d -R {left} {right}` gives an aligned diff instead). There are
+    three views:
     1. upstream patch | adapted patch;
     2. upstream file with the fix | SUSE file with the adapted patch (the
        default);
@@ -304,6 +317,30 @@ to see the counts first.
 
 Running the import again only adds what is new.
 
+## Passphrases and passwords
+
+Commands the dashboard runs in the background have no terminal, so they can't
+steal its keys. When one of them needs a secret, the dashboard asks in a
+dialog instead. Enter sends the answer and Esc cancels.
+
+- **ssh key passphrase:**
+  - before the first `git fetch` (CVE check or backport) the dashboard makes
+    sure an ssh-agent holds your key;
+  - if no agent is running, it starts one for the session and stops it on
+    exit;
+  - so you're asked once per session, not on every fetch;
+  - an agent you already run is used as is.
+- **ssh host-key questions** (yes/no) come in the same dialog, shown in
+  plain text.
+- **OBS password:** when osc's stored password has expired, the dashboard
+  asks for it, checks it against the API and hands it to osc to keep, then
+  refreshes OBS. If you cancel, it asks again at the next refresh (r).
+
+Answers travel over a private socket in `$XDG_RUNTIME_DIR` (mode 0600). They
+are never logged or written to disk by the dashboard. On the command line
+(`dashboard report`, `dashboard backport`) there is no dialog, so ssh still
+needs an agent there.
+
 ## When something doesn't work
 
 - **`dashboard doctor`** (or `D` in the TUI) checks everything the dashboard
@@ -312,7 +349,7 @@ Running the import again only adds what is new.
   - Bugzilla, Jira and Ollama logins;
   - osc credentials;
   - whether the kernel git server resolves (VPN);
-  - an ssh-agent for passphrase-protected keys;
+  - ssh keys (in the TUI, a passphrase-protected key is fine: you're asked);
   - the upstream clone and its base tag;
   - `check-kernel-fix` and alt-lookup;
   - the tools: patch, make, gcc, quilt, rapidquilt, tig and the diff viewer;

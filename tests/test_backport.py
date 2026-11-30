@@ -87,6 +87,7 @@ SEQUENCE_PATCH = """#!/bin/sh
 dir=; stop=; rapid=
 for a; do case "$a" in --fast) ;; --rapid) rapid=1 ;; --dir=*) dir="${a#--dir=}" ;; *) stop="$a" ;; esac; done
 here=$(pwd); tree="$dir/linux-6.12-test"; log="$dir/patch-6.12.log"
+[ -n "$SLOW_SEQUENCE" ] && sleep 31.5  # for the abort test: a step that takes long
 rm -rf "$tree"; mkdir -p "$tree"; cp -r vanilla/. "$tree/"; : > "$log"
 for p in $(grep -E '^[[:space:]]+patches' series.conf | tr -d ' \\t'); do
   [ "$p" = "$stop" ] && break
@@ -882,18 +883,19 @@ def test_side_by_side_views(world):
 
 def test_diff_command_and_builtin_side_by_side(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
-    assert backport.diff_command("nvim -d -R {left} {right}", a, b) == ["nvim", "-d", "-R", str(a), str(b)]
+    assert backport.diff_command("nvim -R -O {left} {right}", a, b) == ["nvim", "-R", "-O", str(a), str(b)]
     assert backport.diff_command("diff -u", a, b) == ["diff", "-u", str(a), str(b)]
     assert backport.diff_command("no-such-tool {left}", a, b) is None
     assert backport.diff_command("", a, b) is None
     left = "".join(f"line {i}\n" for i in range(1, 30))
     right = left.replace("line 10\n", "line ten\n").replace("line 20\n", "")
-    text = backport.side_by_side_text(left, right, width=60)
-    rows = text.splitlines()
-    assert any("line 10" in r and " | " in r and "line ten" in r for r in rows)
-    assert any("line 20" in r and " < " in r for r in rows)
-    assert not any("line 1 " in r for r in rows)  # far from the changes: folded away
-    assert backport.side_by_side_text("x\n", "x\n") == "(the two sides are identical)"
+    rows = backport.side_by_side_text(left, right, width=60).splitlines()
+    assert len(rows) == 29  # the longer file; nothing inserted to line them up
+    assert not any("---" in r for r in rows)
+    assert rows[0].startswith("line 1 ") and rows[0].endswith("│ line 1")
+    assert rows[9].endswith("│ line ten")
+    assert rows[19].endswith("│ line 21")  # line 20 is gone on the right: the rest moves up
+    assert rows[28].startswith("line 29 ") and rows[28].endswith("│")  # the right side has ended
 
 
 
@@ -909,3 +911,118 @@ def test_scratch_is_cleaned_after_a_run(world):
     locks.release(lock)
     removed, skipped = backport.clean_all_scratch(world["cfg"])
     assert removed == ["SL-16.0-cves"] and not porter.scratch.exists()
+
+
+
+def test_abort_at_a_question(world):
+    # A is committed, then B fails: Esc, "yes, abort".
+    porter, ui, outcomes = run_backport(world, [world["a"], world["b"]], ["y", backport.ABORT, "y"])
+    assert [o.result for o in outcomes] == ["committed", "aborted"]
+    assert ui.questions[-1][0].startswith("Abort the backport?") and ui.questions[-1][1] == ["n", "y"]
+    wt = porter.worktree
+    assert git(wt, "status", "--porcelain") == ""  # B's patch is gone again
+    assert git(wt, "log", "-1", "--format=%s") == "foo: fix line 10 (from scripts/log)."  # A stays
+    assert any("Aborted." in line for line in ui.lines)
+
+
+def test_abort_then_go_back(world):
+    _, ui, outcomes = run_backport(world, [world["b"]], [backport.ABORT, "n", "s"])
+    assert [o.result for o in outcomes] == ["skipped"]
+    assert ui.questions[0][0] == ui.questions[2][0]  # the same question again
+
+
+def test_abort_while_a_step_runs(world, monkeypatch):
+    import time
+
+    monkeypatch.setenv("SLOW_SEQUENCE", "1")
+    ui = FakeUi([])
+    porter = backport.Backporter(world["cfg"], "SL-16.0", ui, fetch=False)
+
+    async def run():
+        task = asyncio.create_task(porter.backport([world["a"]]))
+        for _ in range(500):
+            if any("checking it applies" in line for line in ui.lines):
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.3)  # sequence-patch is sleeping now
+        started = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return time.monotonic() - started
+
+    took = asyncio.run(run())
+    assert took < 5  # not the 31.5 s of the step
+    assert git(porter.worktree, "status", "--porcelain") == ""  # the inserted patch was undone
+    left = subprocess.run(["pgrep", "-f", "^sleep 31[.]5$"], capture_output=True, text=True).stdout.split()
+    assert left == []  # the whole process group was stopped
+
+
+def test_dialogs_back_out():
+    from textual.app import App
+
+    from dashboard.screens import ChoiceScreen, TextScreen
+
+    app = App()
+    results = []
+
+    async def run():
+        async with app.run_test() as pilot:
+            app.push_screen(ChoiceScreen("Q?", [("y", "yes"), ("n", "no")], "y"), results.append)
+            await pilot.pause()
+            await pilot.press("escape")
+            app.push_screen(TextScreen("Reason:"), results.append)
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+
+    asyncio.run(run())
+    assert results == [backport.ABORT, ""]
+
+
+def test_backport_screen_escape_aborts_a_running_step(monkeypatch, tmp_path):
+    from dashboard import screens
+    from dashboard.app import Dashboard
+    from dashboard.config import load_config
+    from dashboard.store import Store
+
+    class SlowPorter:
+        def __init__(self, cfg, branch, ui, *args, **kwargs):
+            self.ui = ui
+
+        async def backport(self, commits):
+            self.ui.log("checking it applies…")
+            await asyncio.sleep(60)
+
+        async def summary(self):
+            return []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(screens.backport, "Backporter", SlowPorter)
+    app = Dashboard(load_config(tmp_path / "config.toml"), Store(":memory:"))
+
+    async def run():
+        async with app.run_test() as pilot:
+            app.push_screen(screens.BackportScreen(app.config, {"branch": "SL-16.0", "commits": ["x"],
+                                                                "refs": "", "mainline": ""}))
+            await pilot.pause()
+            screen = app.screen
+            assert screen.running
+            await pilot.press("escape")  # asks first
+            await pilot.pause()
+            assert isinstance(app.screen, screens.ConfirmScreen)
+            await pilot.press("y")
+            for _ in range(100):
+                if not screen.running:
+                    break
+                await pilot.pause(0.02)
+            assert not screen.running and app.screen is screen
+            text = "\n".join(str(line.text) for line in screen.query_one(screens.RichLog).lines)
+            assert "Aborted." in text
+            await pilot.press("escape")  # now it closes
+            await pilot.pause()
+            assert app.screen is not screen
+
+    asyncio.run(run())

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
 
 import httpx
 
@@ -12,6 +14,20 @@ MAX_WAIT = 30  # seconds; a longer Retry-After isn't worth sitting through
 
 class SourceError(Exception):
     """A fetch failed in a way worth showing to the user."""
+
+
+def kill_tree(proc) -> None:
+    """Stop a command and everything it started (make -j, rapidquilt, ...).
+
+    Commands run with start_new_session=True, so their pid is also their process group.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
 
 
 async def get_with_retry(client: httpx.AsyncClient, url: str, attempts: int = 3, **kwargs) -> httpx.Response:
