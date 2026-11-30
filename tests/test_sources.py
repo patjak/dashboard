@@ -113,3 +113,57 @@ def test_obs_requests():
     assert not mine.attention
     assert "factory-staging" in mine.detail
     assert mine.url == "https://obs.example/request/show/11"
+
+
+def test_get_with_retry(monkeypatch):
+    import asyncio
+
+    import httpx
+
+    from dashboard import sources
+
+    waits = []
+
+    async def no_sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(sources.asyncio, "sleep", no_sleep)
+
+    def server(script):
+        calls = []
+
+        def handler(request):
+            calls.append(request.url.path)
+            step = script.pop(0)
+            if step == "drop":
+                raise httpx.ConnectError("connection reset")
+            status, headers = step
+            return httpx.Response(status, headers=headers, json={})
+
+        return httpx.MockTransport(handler), calls
+
+    async def get(script, **kw):
+        transport, calls = server(script)
+        async with httpx.AsyncClient(base_url="https://bz", transport=transport) as client:
+            return await sources.get_with_retry(client, "/rest/bug", **kw), calls
+
+    resp, calls = asyncio.run(get([(429, {"retry-after": "7"}), (200, {})]))
+    assert resp.status_code == 200 and len(calls) == 2 and waits == [7.0]
+
+    waits.clear()
+    resp, calls = asyncio.run(get(["drop", (503, {}), (200, {})]))
+    assert resp.status_code == 200 and waits == [1, 2]
+
+    waits.clear()
+    resp, calls = asyncio.run(get([(429, {"retry-after": "3600"}), (502, {}), (502, {})]))
+    assert resp.status_code == 502 and len(calls) == 3 and waits == [sources.MAX_WAIT, 2]  # capped
+
+    resp, calls = asyncio.run(get([(404, {})]))
+    assert resp.status_code == 404 and len(calls) == 1  # not retried
+
+    try:
+        asyncio.run(get(["drop", "drop", "drop"]))
+    except httpx.ConnectError:
+        pass
+    else:
+        raise AssertionError("a persistent network error must surface")

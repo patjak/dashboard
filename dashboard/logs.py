@@ -15,6 +15,10 @@ from dashboard.config import STATE_DIR
 
 LOG_PATH = STATE_DIR / "dashboard.log"
 log = logging.getLogger("dashboard")
+# Without setup() (tests, library use) records go nowhere; never to stderr, which would
+# scribble over the TUI.
+log.addHandler(logging.NullHandler())
+log.propagate = False
 OUTPUT_LIMIT = 2000  # characters of a failed command's output to keep
 
 
@@ -24,13 +28,12 @@ def setup(path: Path = LOG_PATH) -> Path:
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s"))
     log.addHandler(handler)
     log.setLevel(logging.INFO)
-    log.propagate = False
     return path
 
 
 def command_failed(args, code: int, output: str, cwd=None) -> None:
     """Record a command that exited non-zero, with the end of its output."""
-    if not log.handlers:
+    if not any(not isinstance(h, logging.NullHandler) for h in log.handlers):
         return
     shown = " ".join(str(a) for a in args)
     tail = output.strip()[-OUTPUT_LIMIT:]

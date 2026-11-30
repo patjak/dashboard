@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from dashboard import backport, backport_ai
+from dashboard import backport, backport_ai, locks
 from dashboard.config import KernelConfig, OllamaConfig
 
 SAMPLE = """\
@@ -270,7 +270,60 @@ def test_keep_leaves_worktree_and_blocks_next_run(world):
     wt = porter.worktree
     assert "series.conf" in git(wt, "status", "--porcelain")
     with pytest.raises(backport.BackportError, match="uncommitted changes"):
-        run_backport(world, [world["a"]], [])
+        run_backport(world, [world["a"]], ["q"])  # quit at the "worktree isn't clean" question
+    with pytest.raises(backport.BackportError, match="uncommitted changes"):
+        run_backport(world, [world["a"]], [], assume_yes=True)  # never resets on its own
+
+
+def test_dirty_worktree_can_be_viewed_and_reset(world):
+    porter, _, _ = run_backport(world, [world["b"]], ["k"])
+    wt = porter.worktree
+    # view, then reset but say no, then reset and confirm; then A is backported as usual
+    porter, ui, outcomes = run_backport(world, [world["a"]], ["v", "r", "n", "r", "y", "y"])
+    assert any(line == "VIEW uncommitted changes" for line in ui.lines)
+    assert any("The worktree was reset." in line for line in ui.lines)
+    assert [o.result for o in outcomes] == ["committed"]
+    assert git(wt, "status", "--porcelain") == ""
+    assert not (wt / "patches.suse" / "bar-fix-line-5.patch").exists()
+
+
+def test_reset_is_never_offered_outside_the_dashboards_worktrees(world, tmp_path):
+    # The branch is checked out in a checkout of the user's own (not under worktree_dir).
+    clone = world["clone"]
+    git(clone, "branch", "SL-16.0-cves", "origin/SL-16.0")
+    own = tmp_path / "my-checkout"
+    git(clone, "worktree", "add", "-q", str(own), "SL-16.0-cves")
+    (own / "notes.txt").write_text("mine\n")
+    ui = FakeUi(["r", "y"])
+    porter = backport.Backporter(world["cfg"], "SL-16.0", ui, fetch=False)
+    with pytest.raises(backport.BackportError, match="uncommitted changes"):
+        asyncio.run(porter.backport([world["a"]]))
+    assert ui.questions == [] and (own / "notes.txt").exists()
+
+
+def test_old_transcripts_are_pruned(tmp_path, world):
+    porter = backport.Backporter(world["cfg"], "SL-16.0", FakeUi([]), fetch=False)
+    porter.transcript_dir = tmp_path / "t"
+    porter.transcript_dir.mkdir()
+    for i in range(60):
+        (porter.transcript_dir / f"20260101-0000{i:02d}-x.json").write_text("[]")
+    new = porter.new_transcript("abcdef1234567890")
+    kept = sorted(porter.transcript_dir.glob("*.json"))
+    assert len(kept) == backport.TRANSCRIPTS_KEPT - 1 and not new.exists()  # it's written by the session
+    assert kept[0].name == "20260101-000011-x.json"  # the oldest went
+
+
+def test_context_overflow_is_noticed():
+    lines = []
+    session = backport_ai.Session(OllamaConfig(model="m"), None, lambda text, style="": lines.append(text))
+    session.num_ctx = 1000
+    session.messages = [{"role": "user", "content": "x" * 30}]
+    session.check_overflow(500)
+    assert not session.overfull
+    session.check_overflow(990)
+    assert session.overfull and any("filled the context window" in line for line in lines)
+    session.check_overflow(999)
+    assert len(lines) == 1  # said once
 
 
 def test_assume_yes_and_base_kernel(world):
@@ -350,6 +403,7 @@ def ai_porter(world, replies, answers, **cfg):
     ui = FakeUi(answers)
     porter = backport.Backporter(world["cfg"], "SL-16.0", ui, refs="CVE-2026-1 bsc#42", fetch=False,
                                  ollama=ollama, transport=httpx.MockTransport(fake))
+    porter.transcript_dir = Path(world["cfg"].worktree_dir).parent / "transcripts"  # not the real one
     return porter, ui, fake
 
 
@@ -469,7 +523,7 @@ def test_edits_sent_as_a_json_string(world):
     outcomes = asyncio.run(porter.backport([world["b"]]))
     assert [o.result for o in outcomes] == ["adapted"]
     assert "isn't valid JSON" in fake.requests[1]["messages"][-1]["content"]
-    transcript = json.loads((porter.scratch / "assistant" / "transcript.json").read_text())
+    transcript = json.loads(porter.last_transcript.read_text())
     assert transcript[0]["role"] == "system"
     assert transcript[-1]["role"] == "tool" and transcript[-1]["content"].startswith("Accepted")
 
@@ -668,6 +722,7 @@ def test_compile_errors_go_to_the_assistant(world):
 
 def test_unbuildable_objects_are_skipped(world):
     porter, ui, _ = run_backport(world, [world["a"]], ["y"])
+    asyncio.run(porter.sequence(rapid=world["cfg"].rapid))  # the run cleaned its trees up
     ok, errors = asyncio.run(porter.compile_files(["drivers/none.c", "drivers/foo.c"]))
     assert ok and errors == []
 
@@ -839,3 +894,18 @@ def test_diff_command_and_builtin_side_by_side(tmp_path):
     assert any("line 20" in r and " < " in r for r in rows)
     assert not any("line 1 " in r for r in rows)  # far from the changes: folded away
     assert backport.side_by_side_text("x\n", "x\n") == "(the two sides are identical)"
+
+
+
+def test_scratch_is_cleaned_after_a_run(world):
+    porter, _, _ = run_backport(world, [world["b"]], ["s"])  # fails: builds the before-tree too
+    left = sorted(p.name for p in porter.scratch.iterdir())
+    assert not any(n.startswith("linux-") and not n.endswith(".orig") for n in left)
+    assert "before" not in left and "assistant" not in left
+    # everything, for `dashboard clean`; a branch being worked on is skipped
+    lock = locks.try_lock(Path(world["cfg"].worktree_dir) / "SL-16.0-cves.lock")
+    removed, skipped = backport.clean_all_scratch(world["cfg"])
+    assert (removed, skipped) == ([], ["SL-16.0-cves"])
+    locks.release(lock)
+    removed, skipped = backport.clean_all_scratch(world["cfg"])
+    assert removed == ["SL-16.0-cves"] and not porter.scratch.exists()

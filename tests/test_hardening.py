@@ -60,8 +60,9 @@ def test_log_file_records_failed_commands(tmp_path):
         assert "command failed (exit 128) in /repo: git fetch origin" in text and "fatal: could not read" in text
     finally:
         for handler in list(logs.log.handlers):
-            logs.log.removeHandler(handler)
-            handler.close()
+            if not isinstance(handler, logging.NullHandler):
+                logs.log.removeHandler(handler)
+                handler.close()
 
 
 def test_doctor_helpers(tmp_path):

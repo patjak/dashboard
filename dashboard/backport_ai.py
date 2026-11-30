@@ -818,6 +818,7 @@ class Session:
         self.lookups = 0
         self.num_ctx = 0
         self.can_think = True
+        self.overfull = False  # the conversation reached the context window
         self.numbered = 0  # lookups so far, for "[lookup #n]"
         self.seen: dict[str, tuple[int, int]] = {}  # lookup key -> (number, message index)
         self.reads: dict[tuple[str, str], list[tuple[int, int, int, int]]] = {}  # (tree, file) -> ranges
@@ -876,7 +877,8 @@ class Session:
         Rare on purpose: changing earlier messages defeats Ollama's prompt cache, so
         the whole conversation gets evaluated again.
         """
-        limit = int(self.num_ctx * 0.8 * 3)  # C code is ~3 characters per token
+        # C code is ~3 characters per token; after an overflow, make real room.
+        limit = int(self.num_ctx * (0.5 if self.overfull else 0.8) * 3)
         size = sum(len(m.get("content") or "") for m in self.messages)
         for m in self.messages:
             if size <= limit:
@@ -903,7 +905,19 @@ class Session:
             except ValueError:
                 msg = resp.status_code
             raise RuntimeError(f"Ollama: {msg}")
-        return resp.json()["message"]
+        data = resp.json()
+        self.check_overflow(int(data.get("prompt_eval_count") or 0))
+        return data["message"]
+
+    def check_overflow(self, prompt_tokens: int) -> None:
+        """Ollama silently drops the start of a conversation that outgrows num_ctx (instructions
+        included). Notice when it gets close, say so once, and trim harder from then on."""
+        estimated = sum(len(m.get("content") or "") for m in self.messages) // 3
+        used = max(prompt_tokens, estimated)
+        if used >= 0.95 * self.num_ctx and not self.overfull:
+            self.overfull = True
+            self.log(f"    (the conversation filled the context window: ~{used} of {self.num_ctx} tokens; "
+                     "older lookups are dropped from now on. A larger num_ctx would help.)", "yellow")
 
     def save(self) -> None:
         if self.transcript:

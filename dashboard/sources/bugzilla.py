@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 from datetime import datetime, timezone
 
@@ -10,7 +9,7 @@ import httpx
 
 from dashboard.config import BugzillaConfig
 from dashboard.models import Activity, Item, parse_time
-from dashboard.sources import SourceError
+from dashboard.sources import SourceError, get_with_retry
 
 FIELDS = "id,alias,summary,status,resolution,priority,severity,product,component,last_change_time,flags"
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,}\b")
@@ -76,7 +75,8 @@ async def fetch(cfg: BugzillaConfig) -> list[Item]:
     items: dict[str, Item] = {}
     async with httpx.AsyncClient(base_url=cfg.url, headers=headers, timeout=60) as client:
         for params in queries:
-            resp = await client.get("/rest/bug", params={**params, "include_fields": FIELDS, "api_key": cfg.api_key})
+            resp = await get_with_retry(client, "/rest/bug",
+                                        params={**params, "include_fields": FIELDS, "api_key": cfg.api_key})
             data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
             if resp.is_error or data.get("error"):
                 raise SourceError(f"Bugzilla: {data.get('message') or resp.status_code}")
@@ -150,12 +150,8 @@ async def activity(cfg: BugzillaConfig, start: datetime, end: datetime) -> list[
     async with httpx.AsyncClient(base_url=cfg.url, headers={"Accept": "application/json"}, timeout=60) as client:
 
         async def get(path: str, params) -> dict:
-            # The server rate-limits (HTTP 429), so requests are sequential and back off.
-            for attempt in range(5):
-                resp = await client.get(path, params=params)
-                if resp.status_code != 429:
-                    break
-                await asyncio.sleep(float(resp.headers.get("retry-after", 2 ** attempt)))
+            # The server rate-limits (HTTP 429): requests are sequential and back off.
+            resp = await get_with_retry(client, path, attempts=5, params=params)
             data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
             if resp.is_error or data.get("error"):
                 raise SourceError(f"Bugzilla: {data.get('message') or resp.status_code}")
@@ -190,10 +186,7 @@ async def summaries(cfg: BugzillaConfig, ids: list[int]) -> dict[int, str]:
             # permissive: skip bugs I may not see instead of failing the whole batch.
             params = [("api_key", cfg.api_key), ("include_fields", "id,summary"), ("permissive", "1"),
                       *(("id", str(b)) for b in ids[i:i + BATCH])]
-            resp = await client.get("/rest/bug", params=params)
-            if resp.status_code == 429:
-                await asyncio.sleep(float(resp.headers.get("retry-after", 5)))
-                resp = await client.get("/rest/bug", params=params)
+            resp = await get_with_retry(client, "/rest/bug", params=params)
             data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
             if resp.is_error or data.get("error"):
                 raise SourceError(f"Bugzilla: {data.get('message') or resp.status_code}")

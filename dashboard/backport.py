@@ -26,12 +26,13 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
 from dashboard import locks, logs
-from dashboard.config import KernelConfig, OllamaConfig
+from dashboard.config import STATE_DIR, KernelConfig, OllamaConfig
 from dashboard.sources import SourceError
 from dashboard.sources.kernel import GIT_ENV, CheckResult, error_text, git_locked, parse_check
 
@@ -141,6 +142,7 @@ def mainline_from_describe(described: str) -> str:
 
 
 REPORT_LINES = 120
+TRANSCRIPTS_KEPT = 50
 
 
 def rapid_report(output: str, patch: str) -> list[str]:
@@ -166,6 +168,24 @@ def rapid_report(output: str, patch: str) -> list[str]:
 def scratch_root(cfg: KernelConfig) -> Path:
     """scratch_dir with {user} filled in (the SUSE login, else the local one)."""
     return Path(cfg.scratch_dir.format(user=cfg.user or getpass.getuser())).expanduser()
+
+
+def clean_all_scratch(cfg: KernelConfig) -> tuple[list[str], list[str]]:
+    """Remove every branch's scratch directory: (removed, skipped because a backport is running)."""
+    root = scratch_root(cfg)
+    removed, skipped = [], []
+    for branch_dir in sorted(p for p in root.glob("*") if p.is_dir()) if root.exists() else []:
+        lock_path = Path(cfg.worktree_dir).expanduser() / f"{branch_dir.name}.lock"
+        lock = locks.try_lock(lock_path) if lock_path.exists() else None
+        if lock_path.exists() and lock is None:
+            skipped.append(branch_dir.name)
+            continue
+        try:
+            shutil.rmtree(branch_dir, ignore_errors=True)
+            removed.append(branch_dir.name)
+        finally:
+            locks.release(lock)
+    return removed, skipped
 
 
 def safe_name(branch: str) -> str:
@@ -211,6 +231,8 @@ class Backporter:
         self._known: tuple[set[str], set[str]] | None = None
         self._siblings: dict[str, list[str]] = {}
         self._lock: int | None = None
+        self.transcript_dir = STATE_DIR / "transcripts"
+        self.last_transcript: Path | None = None
         self._warned_db = False
 
     @property
@@ -245,12 +267,7 @@ class Backporter:
             raise BackportError(f"Another dashboard{f' (pid {pid})' if pid else ''} is backporting to "
                                 f"{self.work_branch} right now; wait for it to finish.")
         self.worktree = await self.find_or_create_worktree(repo, origin)
-        status = await must(self.worktree, "git", "status", "--porcelain", "--untracked-files=normal")
-        if status.strip():
-            raise BackportError(
-                f"{self.worktree} has uncommitted changes (a patch kept for fixing by hand?). "
-                "Commit or clean them first:\n" + status.rstrip()
-            )
+        await self.handle_dirty_worktree()
         behind = int((await must(self.worktree, "git", "rev-list", "--count", f"HEAD..{origin}")).strip())
         if behind:
             self.ui.log(f"{self.work_branch} is {behind} commits behind {origin}; rebasing…", "dim")
@@ -262,6 +279,42 @@ class Backporter:
         self.ui.log(f"Working in {self.worktree} on {self.work_branch} "
                     f"({ahead} commits ahead of {origin})", "dim")
         return self.worktree
+
+    async def handle_dirty_worktree(self) -> None:
+        """Uncommitted changes (a patch kept for fixing, an interrupted run): view, reset or stop.
+
+        Resetting is only offered in worktrees the dashboard created itself, never in a
+        checkout of yours that happens to have the branch.
+        """
+        status = (await must(self.worktree, "git", "status", "--porcelain", "--untracked-files=normal")).rstrip()
+        if not status:
+            return
+        message = f"{self.worktree} has uncommitted changes (a patch kept for fixing by hand, or an interrupted run)"
+        own = self.worktree.resolve().is_relative_to(Path(self.cfg.worktree_dir).expanduser().resolve())
+        if not own or self.assume_yes:
+            raise BackportError(f"{message}. Commit or clean them first:\n{status}")
+        self.ui.log(f"  {message}:", "yellow")
+        for line in status.splitlines():
+            self.ui.log(f"    {line}", "yellow")
+        choices = [("v", "view the changes"), ("r", "reset the worktree (discards them)"), ("q", "quit")]
+        while True:
+            key = await self.ui.ask("The work branch's worktree isn't clean", choices, "q")
+            if key == "v":
+                diff = (await run(self.worktree, "git", "diff", "HEAD"))[1]
+                untracked = (await run(self.worktree, "git", "ls-files", "--others", "--exclude-standard"))[1]
+                await self.ui.view("uncommitted changes", f"{status}\n\n{diff}"
+                                   + (f"\nuntracked files:\n{untracked}" if untracked.strip() else ""))
+                continue
+            if key == "r":
+                sure = await self.ui.ask(f"Discard all uncommitted changes in {self.worktree}?",
+                                         [("y", "yes, discard them"), ("n", "no")], "n")
+                if sure != "y":
+                    continue
+                await must(self.worktree, "git", "reset", "-q", "--hard", "HEAD")
+                await must(self.worktree, "git", "clean", "-q", "-f", "-d")
+                self.ui.log("  The worktree was reset.", "dim")
+                return
+            raise BackportError(f"{message}. Commit or clean them first:\n{status}")
 
     async def find_or_create_worktree(self, repo: Path, origin: str) -> Path:
         listing = await must(repo, "git", "worktree", "list", "--porcelain")
@@ -508,6 +561,19 @@ class Backporter:
             return await self._backport(refs_or_shas)
         finally:
             self.close()  # the branch is free again, however the run ended
+            self.clean_scratch()
+
+    def clean_scratch(self) -> None:
+        """Free the RAM (scratch is usually tmpfs) that the next run doesn't need.
+
+        Kept: the unpacked vanilla tree (*.orig, slow to recreate) and the build directory
+        (incremental compiles). Gone: expanded trees, the before-tree, the assistant's copies.
+        """
+        for tree in self.scratch.glob("linux-*"):
+            if tree.is_dir() and not tree.name.endswith(".orig"):
+                shutil.rmtree(tree, ignore_errors=True)
+        for name in ("before", "assistant", "side-by-side", "format-patch"):
+            shutil.rmtree(self.scratch / name, ignore_errors=True)
 
     async def _backport(self, refs_or_shas: list[str]) -> list[Outcome]:
         if self.worktree is None or self._lock is None:
@@ -759,14 +825,14 @@ class Backporter:
         while True:
             self.ui.log(f"  asking {self.ollama.assistant_model} to adapt it (this can take a while)…", "bold")
             session = backport_ai.Session(self.ollama, tools, self.ui.log, self.transport,
-                                          transcript=ws.work / "transcript.json")
+                                          transcript=self.new_transcript(sha))
             first = backport_ai.brief(ws, subject, message, helper["prerequisites"], hint, previous)
             try:
                 result = await session.run(first, check)
             except RuntimeError as exc:
                 result = str(exc)
             except Exception as exc:  # a bug or odd model output must not end the whole run
-                result = f"internal error {type(exc).__name__}: {exc} (transcript: {ws.work / 'transcript.json'})"
+                result = f"internal error {type(exc).__name__}: {exc} (transcript: {self.last_transcript})"
             if isinstance(result, str):
                 patch_path.write_text(original)
                 self.ui.log(f"  The assistant gave up: {result}", "yellow")
@@ -932,6 +998,15 @@ class Backporter:
         errors = [line.replace(prefix, "") for line in out.splitlines()
                   if "error:" in line or "warning:" in line]
         return False, (errors or [line.replace(prefix, "") for line in out.splitlines()[-15:]])[:40]
+
+    def new_transcript(self, sha: str) -> Path:
+        """Where an assistant session's conversation is saved: on disk, kept after the run."""
+        directory = self.transcript_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        for old in sorted(directory.glob("*.json"))[:-TRANSCRIPTS_KEPT + 1 or None]:
+            old.unlink(missing_ok=True)
+        self.last_transcript = directory / f"{time.strftime('%Y%m%d-%H%M%S')}-{sha[:12]}.json"
+        return self.last_transcript
 
     def close(self) -> None:
         """Let other dashboards work on this branch again."""

@@ -133,6 +133,17 @@ def parse_check(output: str) -> CheckResult:
     return result
 
 
+def unreadable_check(cve: str, result: CheckResult) -> str:
+    """A result that says something must be done but not where: the script's output changed?"""
+    if result.summary.startswith("ACTION NEEDED") and not result.needed and not result.pending:
+        return (f"check-kernel-fix {cve} says ACTION NEEDED, but no branch could be read from its output "
+                "(has its format changed?); see the raw output in the CVE's details")
+    if not result.summary:
+        return (f"check-kernel-fix {cve}: no verdict line (ACTION NEEDED / NO ACTION NEEDED) in its output "
+                "(has its format changed?); see the raw output in the CVE's details")
+    return ""
+
+
 async def check_kernel_fix(cfg: KernelConfig, cve: str) -> tuple[str, str]:
     """(output, problem): problem is "" when the script gave a usable answer."""
     code, out, err = await run_full(cfg, "./scripts/check-kernel-fix", cve, timeout=600)
@@ -260,9 +271,18 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
                  progress=None) -> list[str]:
     """Refresh tracking for ``cves`` ({cve: {"bug": ..., "title": ...}}). Returns errors.
 
-    ``progress(text)`` is called with a short status while working.
+    ``progress(text, done, total)`` is called before each step: the fetch, each
+    check-kernel-fix run, and checking the branches.
     """
-    say = progress or (lambda text: None)
+    todo = [c for c in cves if force or stale((store.cve(c) or {}).get("checked_at", ""), cfg.refresh_hours)] \
+        if cfg.check_script else []
+    total = int(cfg.fetch) + len(todo) + 1
+    step = 0
+
+    def say(text: str) -> None:
+        if progress:
+            progress(text, step, total)
+
     errors: list[str] = []
     if cfg.fetch:
         say("git fetch origin…")
@@ -270,20 +290,23 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
             await fetch_origin(cfg)
         except SourceError as exc:
             errors.append(f"{exc}. Using the refs from the last successful fetch.")
+        step += 1
 
     for cve, info in cves.items():
         store.save_cve(cve, bug=info.get("bug", ""), title=info.get("title", ""))
 
     checks: dict[str, CheckResult] = {}
     if cfg.check_script:
-        todo = [c for c in cves if force or stale((store.cve(c) or {}).get("checked_at", ""), cfg.refresh_hours)]
         for i, cve in enumerate(todo, 1):
-            say(f"check-kernel-fix {cve} ({i}/{len(todo)})…")
+            say(f"check-kernel-fix {cve} ({i} of {len(todo)})…")
             output, problem = await check_kernel_fix(cfg, cve)
+            step += 1
             if problem:
                 errors.append(problem)
                 continue  # the stored result from the last good run stays
             result = parse_check(output)
+            if unread := unreadable_check(cve, result):
+                errors.append(unread)
             store.save_cve(cve, cvss=result.cvss, summary=result.summary, output=output, checked_at=now())
             checks[cve] = result
         for cve in cves:

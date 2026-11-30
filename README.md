@@ -328,8 +328,26 @@ Running the import again only adds what is new.
   first keeps a copy as `config.toml.broken`.
 - **Two dashboards at once:** the second one warns at startup, and a backport
   to a branch another dashboard is already working on is refused.
+- **Progress:** while the CVE check or a refresh runs, a line above the key
+  hints shows it, e.g. `⟳ CVE check: check-kernel-fix CVE-2026-99148 (2 of 5)…`,
+  with a progress bar and the elapsed time. The CVEs tab title shows ⟳, and
+  `c` during a check says it's already running instead of starting again.
 - **Background tasks never close the app:** errors are shown and logged
   instead.
+- **Bugzilla and Jira** requests are retried (3 tries with backoff) on rate
+  limits (429), gateway errors (502–504) and network hiccups.
+- **RAM:** a backport run removes its expanded trees from the scratch
+  directory (tmpfs) when it ends. It keeps only the unpacked vanilla tree
+  and the build directory. `dashboard clean` removes those too.
+- **A worktree with uncommitted changes**, e.g. after an interrupted run, can
+  be viewed or reset from the backport prompt (with a confirmation). That
+  is only offered in the dashboard's own worktrees.
+- **Assistant transcripts** are kept in `~/.local/state/dashboard/transcripts/`
+  (the newest 50). If a session fills the model's context window, the log
+  says so and older lookups are trimmed.
+- **check-kernel-fix output the dashboard can't read** (ACTION NEEDED with no
+  readable branch, or no verdict) is reported as a possible format change
+  instead of silently showing nothing to do.
 
 ## Tests
 

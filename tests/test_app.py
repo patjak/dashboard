@@ -2,7 +2,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from textual.widgets import DataTable, Input, TextArea
+from textual.widgets import DataTable, Input, TabbedContent, TextArea
 
 from dashboard import app as app_module
 from dashboard import report
@@ -160,5 +160,52 @@ def test_cve_problems_stay_on_the_cves_tab(dashboard, tmp_path):
             await pilot.press("1")
             await pilot.pause()
             assert "Last CVE check" not in str(app.query_one("#detail-text").render())
+
+    asyncio.run(run())
+
+
+def test_cve_check_shows_progress(dashboard, tmp_path, monkeypatch):
+    app, store = dashboard
+    (tmp_path / ".git").mkdir()
+    app.config.kernel.repo, app.config.kernel.user = str(tmp_path), "me"
+    gates = [asyncio.Event(), asyncio.Event()]
+    calls = []
+
+    async def slow_update(cfg, store, cves, force=False, progress=None):
+        calls.append(force)
+        progress("git fetch origin…", 0, 3)
+        await gates[0].wait()
+        progress("check-kernel-fix CVE-1 (1 of 1)…", 1, 3)
+        await gates[1].wait()
+        return []
+
+    monkeypatch.setattr(app_module.kernel, "update", slow_update)
+    shown = []
+
+    async def run():
+        async with app.run_test() as pilot:
+            original = app.notify
+            app.notify = lambda message, **kw: (shown.append(message), original(message, **kw))
+            for _ in range(100):  # the check starts by itself after the Bugzilla refresh
+                if calls:
+                    break
+                await pilot.pause(0.01)
+            await pilot.pause()
+            bar = app.query_one("#jobs")
+            assert bar.has_class("busy")
+            assert "⟳ CVE check: git fetch origin…" in str(app.query_one("#job-text").render())
+            assert "⟳" in str(app.query_one(TabbedContent).get_tab("cves").label)
+            await pilot.press("c")  # already running: not started twice
+            assert calls == [False] and any("already running" in m for m in shown)
+            gates[0].set()
+            await pilot.pause(0.05)
+            assert "check-kernel-fix CVE-1 (1 of 1)" in str(app.query_one("#job-text").render())
+            assert app.query_one("#job-bar").progress == 1 and app.query_one("#job-bar").total == 3
+            gates[1].set()
+            await pilot.pause(0.05)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not bar.has_class("busy")
+            assert "⟳" not in str(app.query_one(TabbedContent).get_tab("cves").label)
 
     asyncio.run(run())

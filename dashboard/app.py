@@ -25,6 +25,7 @@ from dashboard.screens import (
 )
 from dashboard.sources import SourceError, bugzilla, jira, kernel, obs
 from dashboard.store import Store
+from dashboard.widgets import JobBar
 
 SOURCES = {
     "bugzilla": ("Bugzilla", bugzilla.fetch),
@@ -116,6 +117,7 @@ class Dashboard(App):
         self.cve_items: dict[str, Item] = {}
         self.cves_checked: datetime | None = None
         self.cve_problems: list[str] = []  # from the last check, shown on the CVEs tab until the next one
+        self.refreshing: set[str] = set()  # sources whose refresh hasn't finished
 
     # Layout
 
@@ -135,6 +137,7 @@ class Dashboard(App):
                 yield DataTable(id="table-journal")
         with VerticalScroll(id="detail"):
             yield Static(id="detail-text")
+        yield JobBar(id="jobs")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -214,14 +217,29 @@ class Dashboard(App):
     def source_config(self, name: str):
         return getattr(self.config, name)
 
+    @property
+    def jobs(self) -> JobBar:
+        return self.query_one("#jobs", JobBar)
+
     def action_refresh(self) -> None:
+        enabled = [name for name in SOURCES if self.source_config(name).enabled]
         for name in SOURCES:
-            if self.source_config(name).enabled:
-                self.state[name] = "refreshing…"
-                self.refresh_source(name)
-            else:
-                self.state[name] = "off"
+            self.state[name] = "refreshing…" if name in enabled else "off"
+        self.refreshing = set(enabled)
+        if enabled:
+            self.jobs.start("refresh", "Refreshing", ", ".join(SOURCES[n][0] for n in enabled), total=len(enabled))
+        for name in enabled:
+            self.refresh_source(name)
         self.update_subtitle()
+
+    def refresh_done(self, name: str) -> None:
+        self.refreshing.discard(name)
+        if not self.refreshing:
+            self.jobs.finish("refresh")
+        else:
+            total = self.jobs.jobs["refresh"].total if self.jobs.running("refresh") else None
+            self.jobs.update("refresh", ", ".join(SOURCES[n][0] for n in SOURCES if n in self.refreshing),
+                             done=(total or 0) - len(self.refreshing))
 
     @work(group="refresh", exclusive=False, exit_on_error=False)
     async def refresh_source(self, name: str) -> None:
@@ -241,6 +259,8 @@ class Dashboard(App):
             self.populate_all()
             if name == "bugzilla" and self.cves_due():
                 self.check_cves()
+        finally:
+            self.refresh_done(name)
         self.update_subtitle()
 
     # CVE tracking
@@ -255,7 +275,7 @@ class Dashboard(App):
         return cves
 
     def cves_due(self) -> bool:
-        if not self.config.kernel.enabled:
+        if not self.config.kernel.enabled or self.jobs.running("cves"):
             return False
         return self.cves_checked is None or (datetime.now() - self.cves_checked).total_seconds() > CVE_RECHECK_SECONDS
 
@@ -265,21 +285,29 @@ class Dashboard(App):
                         severity="warning")
         elif not self.items["bugzilla"]:
             self.notify("CVEs come from the bugs assigned to you; Bugzilla has none (yet).", severity="warning")
+        elif self.jobs.running("cves"):
+            self.notify("A CVE check is already running; its progress is shown at the bottom.")
         else:
             self.check_cves(force=True)
 
     @work(group="cves", exclusive=True, exit_on_error=False)
     async def check_cves(self, force: bool = False) -> None:
         self.cves_checked = datetime.now()
+        cves = self.assigned_cves()
+        self.jobs.start("cves", "CVE check", f"{len(cves)} CVEs")
+        self.populate_cves(self.store.annotations())  # the tab shows ⟳
 
-        def progress(text: str) -> None:
+        def progress(text: str, done: int, total: int) -> None:
             self.state["cves"] = text
+            self.jobs.update("cves", text, done, total)
             self.update_subtitle()
 
         try:
-            errors = await kernel.update(self.config.kernel, self.store, self.assigned_cves(), force, progress)
+            errors = await kernel.update(self.config.kernel, self.store, cves, force, progress)
         except Exception as exc:  # git missing, repo gone, ...
             errors = [f"{type(exc).__name__}: {exc}"]
+        finally:
+            self.jobs.finish("cves")
         self.cve_problems = errors
         done = short_time(datetime.now().astimezone().isoformat())
         self.state["cves"] = f"{done}, {len(errors)} problem{'s' if len(errors) > 1 else ''}" if errors else done
@@ -383,7 +411,8 @@ class Dashboard(App):
         if not self.config.kernel.enabled:
             tab.label = "CVEs (off)"
         else:
-            tab.label = f"CVEs ({len(items)}{f', {attention}!' if attention else ''})"
+            busy = ", ⟳" if self.jobs.running("cves") else ""
+            tab.label = f"CVEs ({len(items)}{f', {attention}!' if attention else ''}{busy})"
 
     def populate_journal(self) -> None:
         """Recent journal entries: enough to review a multi-week report."""
@@ -800,6 +829,16 @@ def run_backport(config: Config, store: Store, args: argparse.Namespace) -> int:
         return 130
 
 
+def run_clean(config: Config) -> int:
+    removed, skipped = backport.clean_all_scratch(config.kernel)
+    root = backport.scratch_root(config.kernel)
+    print(f"Removed {len(removed)} scratch director{'y' if len(removed) == 1 else 'ies'} in {root}"
+          + (f": {', '.join(removed)}" if removed else ""))
+    if skipped:
+        print(f"Skipped (a backport is running): {', '.join(skipped)}")
+    return 0
+
+
 def run_doctor(config: Config) -> int:
     findings = asyncio.run(doctor.run_checks(config, full=True))
     doctor.log_findings(findings)
@@ -860,6 +899,7 @@ def main() -> None:
     bp.add_argument("--yes", "-y", action="store_true", help="commit what applies, skip what doesn't, no questions")
     bp.add_argument("--no-fetch", action="store_true", help="skip git fetch origin")
     commands.add_parser("doctor", help="check that everything the dashboard depends on works")
+    commands.add_parser("clean", help="free the backport scratch directory (expanded kernel trees)")
     imp = commands.add_parser("import-legacy", help="import the old dashboard's ~/.dashboard.xml (read only)")
     imp.add_argument("--xml", type=Path, default=Path.home() / ".dashboard.xml", help="old storage file")
     imp.add_argument("--dry-run", action="store_true", help="show what would be imported without writing")
@@ -880,6 +920,8 @@ def main() -> None:
             sys.exit(run_backport(config, store, args))
         if args.command == "doctor":
             sys.exit(run_doctor(config))
+        if args.command == "clean":
+            sys.exit(run_clean(config))
         if args.command == "import-legacy":
             sys.exit(run_import(config, store, args))
         lock_path = args.db.parent / "dashboard.lock"

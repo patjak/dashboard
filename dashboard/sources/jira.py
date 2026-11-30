@@ -8,7 +8,7 @@ import httpx
 
 from dashboard.config import JiraConfig
 from dashboard.models import Activity, Item, parse_time
-from dashboard.sources import SourceError
+from dashboard.sources import SourceError, get_with_retry
 
 FIELDS = "summary,status,priority,updated,issuetype,project,reporter"
 
@@ -58,7 +58,7 @@ def _check(resp: httpx.Response) -> None:
 async def fetch(cfg: JiraConfig) -> list[Item]:
     params = {"jql": cfg.jql, "fields": FIELDS, "maxResults": 200}
     async with _client(cfg) as client:
-        resp = await client.get("/rest/api/2/search", params=params)
+        resp = await get_with_retry(client, "/rest/api/2/search", params=params)
     _check(resp)
     return parse_issues(resp.json(), cfg.url)
 
@@ -108,9 +108,9 @@ async def activity(cfg: JiraConfig, start: datetime, end: datetime) -> list[Acti
     )
     params = {"jql": jql, "fields": "summary,comment,created,reporter", "expand": "changelog", "maxResults": 200}
     async with _client(cfg) as client:
-        me_resp = await client.get("/rest/api/2/myself")
+        me_resp = await get_with_retry(client, "/rest/api/2/myself")
         _check(me_resp)
-        resp = await client.get("/rest/api/2/search", params=params)
+        resp = await get_with_retry(client, "/rest/api/2/search", params=params)
         _check(resp)
     me = me_resp.json().get("name", "")
     return [a for issue in resp.json().get("issues", []) for a in issue_activities(issue, me, start, end)]

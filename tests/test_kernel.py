@@ -119,9 +119,12 @@ def test_update_end_to_end(tmp_path):
         "CVE-2026-3333": {"bug": "3", "title": "VUL-0: CVE-2026-3333: kernel: c"},
     }
     steps = []
-    errors = asyncio.run(kernel.update(cfg, store, cves, progress=steps.append))
+    errors = asyncio.run(kernel.update(cfg, store, cves, progress=lambda *step: steps.append(step)))
     assert errors == []
-    assert steps[0] == "git fetch origin…"
+    # fetch, three check-kernel-fix runs, the branches: five steps
+    assert [s[1:] for s in steps] == [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5)]
+    assert steps[0][0] == "git fetch origin…" and steps[1][0] == "check-kernel-fix CVE-2026-1111 (1 of 3)…"
+    assert steps[-1][0] == "checking branches…"
 
     rows = {(r["cve"], r["branch"]): r for r in store.cve_branches()}
     assert {k: r["state"] for k, r in rows.items()} == {
@@ -190,3 +193,11 @@ def test_failing_fetch_and_script_are_reported_and_keep_old_results(tmp_path):
     assert store.cve("CVE-2026-2222")["output"] == good
     # Branch states still come from the refs we have.
     assert {r["branch"]: r["state"] for r in store.cve_branches("CVE-2026-2222")} == {"SL-16.1": "pushed"}
+
+
+def test_unreadable_check_output_is_flagged():
+    assert kernel.unreadable_check("CVE-1", kernel.parse_check("Security fix for CVE-1 bsc#2\nACTION NEEDED!\n")) \
+        .startswith("check-kernel-fix CVE-1 says ACTION NEEDED, but no branch could be read")
+    assert "no verdict line" in kernel.unreadable_check("CVE-1", kernel.parse_check("Security fix for CVE-1\n"))
+    assert kernel.unreadable_check("CVE-1", kernel.parse_check(PUSHED_OUTPUT)) == ""
+    assert kernel.unreadable_check("CVE-1", kernel.parse_check("NO ACTION NEEDED: all good\n")) == ""
