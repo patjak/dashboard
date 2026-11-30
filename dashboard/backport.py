@@ -62,6 +62,10 @@ class Ui(Protocol):
 
     async def text(self, question: str) -> str: ...
 
+    async def prompt(self, question: str) -> str:
+        """A line typed under the log (not a dialog); empty when the user is done."""
+        ...
+
     async def view(self, title: str, text: str) -> None: ...
 
     async def compare(self, title: str, left: Path, right: Path) -> None:
@@ -591,6 +595,11 @@ class Backporter:
         answer = await self.ui.text(question)
         return "" if answer in (None, ABORT) else answer
 
+    async def prompt(self, question: str) -> str:
+        ask = getattr(self.ui, "prompt", None) or self.ui.text  # UIs without an inline prompt
+        answer = await ask(question)
+        return "" if answer in (None, ABORT) else answer
+
     async def undo_current(self) -> None:
         """Take the patch being worked on (inserted, not committed) back out of the worktree."""
         name, self.current = self.current, None
@@ -990,7 +999,7 @@ class Backporter:
     async def ask_about(self, session) -> None:
         """Questions about the backport, answered in the assistant's own conversation."""
         while True:
-            question = (await self.text("Ask about this backport (empty line to continue):")).strip()
+            question = (await self.prompt("Ask about this backport (empty line to continue):")).strip()
             if not question:
                 return
             self.ui.log(f"  you: {question}", "bold cyan")
@@ -1169,6 +1178,9 @@ class ConsoleUi:
                 return answer
 
     async def text(self, question: str) -> str:
+        return await read_line(f"{question} ")
+
+    async def prompt(self, question: str) -> str:
         return await read_line(f"{question} ")
 
     async def view(self, title: str, text: str) -> None:

@@ -226,12 +226,13 @@ The failure menu has two extra helpers:
     3. SUSE before | after.
 
     The files are read-only copies, so editing them changes nothing. Without a
-    diff viewer, a built-in two-column view shows the changed regions.
+    viewer, a built-in two-column view shows both files, line next to line.
   - **Questions.** When the session ends, whether with an adapted patch or by
-    giving up, a prompt opens: "Ask about this backport". The model answers in
-    the same conversation, so it remembers what it looked at, and it can look
-    up more code (read-only). An empty line continues; `(q) ask about it` in
-    the review menu comes back to it.
+    giving up, an "Ask about this backport" line appears at the bottom of the
+    backport log, right under what the AI wrote. The answers appear in the log
+    above it. The model answers in the same conversation, so it remembers what
+    it looked at, and it can look up more code (read-only). An empty line or
+    Esc continues; `(q) ask about it` in the review menu comes back to it.
 
 `num_ctx = 0` uses the model's full context window. It is one value for all
 requests because Ollama reloads the model when it changes. On a machine

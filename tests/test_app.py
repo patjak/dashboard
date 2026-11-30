@@ -244,3 +244,109 @@ def test_choice_and_confirm_lists():
 
     asyncio.run(run())
     assert results == ["3", "2", False, True]
+
+
+def test_other_screens_show_only_their_own_keys(monkeypatch, tmp_path):
+    import asyncio
+
+    from textual.widgets import Footer
+
+    from dashboard import screens
+    from dashboard.app import Dashboard
+    from dashboard.config import load_config
+    from dashboard.store import Store
+
+    class SlowPorter:
+        def __init__(self, cfg, branch, ui, *args, **kwargs):
+            self.ui = ui
+
+        async def backport(self, commits):
+            await asyncio.sleep(60)
+
+        async def summary(self):
+            return []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(screens.backport, "Backporter", SlowPorter)
+    app = Dashboard(load_config(tmp_path / "config.toml"), Store(":memory:"))
+    started = []
+    monkeypatch.setattr(app, "action_check_cves", lambda: started.append("cves"))
+
+    def footer_keys():
+        footer = app.screen.query_one(Footer)
+        return {key.action for key in footer.query("FooterKey")}
+
+    async def run():
+        async with app.run_test(size=(160, 40)) as pilot:
+            await pilot.pause()
+            main = footer_keys()
+            app.push_screen(screens.BackportScreen(app.config, {"branch": "SL-16.0", "commits": ["x"],
+                                                                "refs": "", "mainline": ""}))
+            await pilot.pause()
+            inside = footer_keys()
+            await pilot.press("c", "q")  # main-window keys: nothing happens
+            await pilot.pause()
+            assert app.is_running and isinstance(app.screen, screens.BackportScreen)
+            app.screen.workers.cancel_all()
+            return main, inside
+
+    main, inside = asyncio.run(run())
+    assert {"check_cves", "backport", "quit"} <= main
+    assert inside <= {"close", "command_palette"} and "close" in inside  # ^p is Textual's own
+    assert started == []
+
+
+def test_ask_ai_prompt_is_inline(monkeypatch, tmp_path):
+    import asyncio
+
+    from dashboard import screens
+    from dashboard.app import Dashboard
+    from dashboard.config import load_config
+    from dashboard.store import Store
+
+    got = []
+
+    class AskingPorter:
+        def __init__(self, cfg, branch, ui, *args, **kwargs):
+            self.ui = ui
+
+        async def backport(self, commits):
+            while question := await self.ui.prompt("Ask about this backport:"):
+                got.append(question)
+                self.ui.log(f"answer to {question}")
+            got.append("done")
+            return []
+
+        async def summary(self):
+            return []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(screens.backport, "Backporter", AskingPorter)
+    app = Dashboard(load_config(tmp_path / "config.toml"), Store(":memory:"))
+
+    async def run():
+        async with app.run_test(size=(120, 30)) as pilot:
+            app.push_screen(screens.BackportScreen(app.config, {"branch": "SL-16.0", "commits": ["x"],
+                                                                "refs": "", "mainline": ""}))
+            await pilot.pause()
+            screen = app.screen
+            box = screen.query_one("#prompt-box")
+            assert box.display and app.focused.id == "prompt"  # under the log, not a popup
+            await pilot.press(*"why", "enter")
+            await pilot.pause()
+            assert app.screen is screen and box.display
+            await pilot.press("escape")  # done asking; doesn't offer to abort
+            for _ in range(50):
+                if not screen.running:
+                    break
+                await pilot.pause(0.02)
+            assert app.screen is screen and not box.display
+            text = "\n".join(str(line.text) for line in screen.query_one(screens.RichLog).lines)
+            assert "answer to why" in text
+
+    asyncio.run(run())
+    assert got == ["why", "done"]

@@ -695,6 +695,9 @@ class ScreenUi:
     async def text(self, question: str) -> str:
         return await self.screen.app.push_screen_wait(TextScreen(question))
 
+    async def prompt(self, question: str) -> str:
+        return await self.screen.prompt(question)
+
     async def view(self, title: str, text: str) -> None:
         if self.viewer:
             # Hand the terminal to the viewer (tig gives syntax highlighting), then come back.
@@ -733,6 +736,17 @@ class BackportScreen(Screen):
     BackportScreen RichLog {
         height: 1fr;
     }
+    BackportScreen #prompt-box {
+        height: auto;
+        display: none;
+        padding: 0 1;
+    }
+    BackportScreen #prompt-box.active {
+        display: block;
+    }
+    BackportScreen #prompt-label {
+        color: $text-muted;
+    }
     """
     BINDINGS = [Binding("escape", "close", "Close / abort")]
 
@@ -741,13 +755,38 @@ class BackportScreen(Screen):
         self.config = config
         self.request = request
         self.running = False
+        self._prompt: asyncio.Future | None = None  # waiting for a line typed under the log
 
     def compose(self) -> ComposeResult:
         branch = self.request["branch"]
         yield Label(f"Backport to {branch}{self.config.kernel.branch_suffix} (local only, never pushed)",
                     id="heading")
         yield RichLog(wrap=True, markup=False, highlight=False)
+        with Vertical(id="prompt-box"):
+            yield Label("", id="prompt-label")
+            yield Input(id="prompt")
         yield Footer()
+
+    async def prompt(self, question: str) -> str:
+        """Ask for a line in the input under the log; "" when the user is done (empty line or Esc)."""
+        self._prompt = asyncio.get_running_loop().create_future()
+        self.query_one("#prompt-label", Label).update(f"{question}  (Enter sends; empty line or Esc continues)")
+        box = self.query_one("#prompt-box")
+        box.add_class("active")
+        field = self.query_one("#prompt", Input)
+        field.value = ""
+        field.focus()
+        try:
+            return await self._prompt
+        finally:
+            self._prompt = None
+            box.remove_class("active")
+            self.query_one(RichLog).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "prompt" and self._prompt and not self._prompt.done():
+            event.stop()
+            self._prompt.set_result(event.value)
 
     def on_mount(self) -> None:
         self.ui = ScreenUi(self, self.config.kernel.viewer, self.config.kernel.diff_viewer)
@@ -781,6 +820,9 @@ class BackportScreen(Screen):
             self.ui.log("\nDone. Esc closes.", "dim")
 
     def action_close(self) -> None:
+        if self._prompt and not self._prompt.done():  # Esc in the prompt: done asking
+            self._prompt.set_result("")
+            return
         if not self.running:
             self.dismiss()
             return

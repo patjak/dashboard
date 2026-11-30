@@ -106,6 +106,7 @@ class Dashboard(App):
         Binding("6", "tab('topics')", "Topics", show=False),
         Binding("7", "tab('journal')", "Journal", show=False),
     ]
+    MAIN_ACTIONS = {b.action.split("(")[0] for b in BINDINGS}
 
     def __init__(self, config: Config, store: Store, other_instance: str = "", prompts: bool = False):
         super().__init__()
@@ -142,6 +143,16 @@ class Dashboard(App):
             yield Static(id="detail-text")
         yield JobBar(id="jobs")
         yield Footer()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """The main window's keys work (and show in the footer) only in the main window.
+
+        Other screens (the backport tool, the report, dialogs) list just their own keys,
+        and e.g. `c` there doesn't start a CVE check behind them.
+        """
+        if action in self.MAIN_ACTIONS and len(self.screen_stack) > 1:
+            return False
+        return True
 
     async def on_mount(self) -> None:
         # Background commands can't use the terminal; their passphrase prompts come here.
