@@ -108,10 +108,39 @@ branches are never touched. `check-kernel-fix` takes 10–20 s per CVE, so its
 result is cached for `refresh_hours`. The check runs after a Bugzilla refresh
 at most hourly. `c` checks now and re-runs the script.
 
+**CVEs stay on the list** once their bug has been assigned to you, mine
+first:
+
+- **`[handed back]`:** you marked it as handled (below). It's still checked,
+  every `watch_refresh_hours` (24 by default). It gets the attention mark
+  `!` again if a branch needs the fix again, for example a newly affected
+  branch or a push that was dropped.
+- **`[reassigned]`:** someone else has the bug now. It's still checked and
+  shown, but it isn't flagged, since it's theirs to finish.
+- **Assigned again:** if the bug comes back to you, the CVE is yours again.
+
+Bugs listed only because of a needinfo for you don't count as yours.
+
+**`h` Mark as handled** (CVEs tab) is b2tf's "Mark as handled". It hands the
+bug back to the security team:
+
+1. It checks the CVE again (`git fetch` and `check-kernel-fix`).
+2. It refuses unless every branch is **pushed** or **merged**, and lists the
+   ones that aren't. A blacklist entry counts once it's pushed.
+3. It shows the bug and every branch, and asks you to confirm.
+4. It runs kernel-source's `scripts/python/modify-bugs -B <bug>
+   --resolved-cve`. That reassigns the bug to
+   kernel-security-sentinel@lists.suse.com and adds the private comment "All
+   branches handled", using your `~/.bugzillarc` key.
+
+The CVE then stays on the list as `[handed back]`.
+
 ```toml
 [kernel]
 repo = "~/suse/kernel/kernel-source"
 # user = "pjakobsson"   # default: local part of the repo's git user.email
+refresh_hours = 6         # re-run check-kernel-fix for my CVEs after this long
+watch_refresh_hours = 24  # ... and for the ones that were mine once
 ```
 
 ## Backporting
@@ -308,6 +337,7 @@ so the dashboard shows data immediately and works offline.
 | s     | cycle topic status (open → active → done) |
 | c     | check CVEs now (fetch + check-kernel-fix) |
 | b     | backport (pre-filled on a CVE row)       |
+| h     | mark a CVE as handled (CVEs tab)         |
 | S     | settings                                 |
 | D     | doctor: check the setup                  |
 | x     | delete topic or journal entry            |

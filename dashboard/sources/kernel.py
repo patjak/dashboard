@@ -277,8 +277,12 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
     ``progress(text, done, total)`` is called before each step: the fetch, each
     check-kernel-fix run, and checking the branches.
     """
-    todo = [c for c in cves if force or stale((store.cve(c) or {}).get("checked_at", ""), cfg.refresh_hours)] \
-        if cfg.check_script else []
+    def due(cve: str) -> bool:
+        row = store.cve(cve) or {}
+        hours = cfg.refresh_hours if row.get("mine", 1) else cfg.watch_refresh_hours
+        return force or stale(row.get("checked_at", ""), hours)
+
+    todo = [c for c in cves if due(c)] if cfg.check_script else []
     total = int(cfg.fetch) + len(todo) + 1
     step = 0
 
@@ -386,13 +390,41 @@ def _day(ts: str) -> str:
         return ""
 
 
-def cve_items(store, assigned: set[str] | None, bug_url: str) -> list[Item]:
-    """Items for the CVEs tab, from stored tracking. ``assigned`` limits them to CVEs of my current bugs."""
+DONE_STATES = ("pushed", "merged")
+SENTINEL = "kernel-security-sentinel@lists.suse.com"  # where modify-bugs --resolved-cve hands bugs back
+
+
+def ownership(row: dict) -> str:
+    """"" while mine; else "handed back" (I marked it handled) or "reassigned" (someone else took it)."""
+    if row.get("mine", 1):
+        return ""
+    return "handed back" if row.get("handled_at") else "reassigned"
+
+
+def not_handled(branches: list[dict]) -> list[str]:
+    """Why a CVE can't be marked as handled yet: branches that aren't pushed or merged."""
+    if not branches:
+        return ["no branches known (check-kernel-fix found none, or hasn't run)"]
+    return [f"{b['branch']} {b['state']}" for b in branches if b["state"] not in DONE_STATES]
+
+
+async def hand_back(cfg: KernelConfig, bug: str) -> None:
+    """Mark a CVE bug as handled: kernel-source's `modify-bugs -B <bug> --resolved-cve` reassigns it to the
+    security team with a private "All branches handled" comment (as b2tf's "Mark as handled")."""
+    script = cfg.path / "scripts/python/modify-bugs"
+    if not script.exists():
+        raise SourceError(f"{script} not found; is kernel-source up to date?")
+    code, out, err = await run_full(cfg, str(script), "-B", bug, "--resolved-cve", timeout=180)
+    if code != 0:
+        raise SourceError(f"modify-bugs failed for bug {bug}: {error_text(err or out) or f'exit code {code}'}")
+
+
+def cve_items(store, bug_url: str) -> list[Item]:
+    """Items for the CVEs tab: every CVE that was ever mine, mine now first."""
     items = []
-    for row in store.cves():
-        if assigned is not None and row["cve"] not in assigned:
-            continue
+    for row in sorted(store.cves(), key=lambda r: not r.get("mine", 1)):
         branches = store.cve_branches(row["cve"])
+        owner = ownership(row)
         lines = []
         for b in branches:
             dates = []
@@ -405,6 +437,12 @@ def cve_items(store, assigned: set[str] | None, bug_url: str) -> list[Item]:
             lines.append(f"\ncheck-kernel-fix, run {_day(row['checked_at'])}: {row['summary'] or '?'}")
             lines.append(row["output"].rstrip())
         states = [b["state"] for b in branches]
+        if owner == "handed back":
+            lines.insert(0, f"Handed back to the security team {_day(row['handled_at'])}; watched in case a "
+                            "branch needs the fix again.\n")
+        elif owner == "reassigned":
+            lines.insert(0, f"No longer assigned to me (since {_day(row['released_at'])}); still watched.\n")
+        unfinished = any(s in ("needed", "maybe") for s in states)
         items.append(Item(
             source="cves",
             id=row["cve"],
@@ -415,7 +453,10 @@ def cve_items(store, assigned: set[str] | None, bug_url: str) -> list[Item]:
             updated=max([b["merged_at"] or b["pushed_at"] for b in branches] or [""]),
             kind="cve",
             detail="\n".join(lines),
-            attention=any(s in ("needed", "maybe") for s in states),
-            extra={"bug": row["bug"], "branches": [(b["branch"], b["state"]) for b in branches]},
+            # Mine: anything unfinished. Handed back: only if a branch needs the fix again.
+            # Reassigned to someone else: theirs to finish, so no flag.
+            attention=unfinished and owner != "reassigned",
+            extra={"bug": row["bug"], "branches": [(b["branch"], b["state"]) for b in branches],
+                   "owner": owner, "not_handled": not_handled(branches)},
         ))
     return items

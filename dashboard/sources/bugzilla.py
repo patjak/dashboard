@@ -11,7 +11,7 @@ from dashboard.config import BugzillaConfig
 from dashboard.models import Activity, Item, parse_time, comment_text
 from dashboard.sources import SourceError, get_with_retry
 
-FIELDS = "id,alias,summary,status,resolution,priority,severity,product,component,last_change_time,flags"
+FIELDS = "id,alias,summary,status,resolution,priority,severity,product,component,last_change_time,flags,assigned_to"
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,}\b")
 
 
@@ -50,7 +50,9 @@ def parse_bugs(data: dict, web_url: str, email: str = "") -> list[Item]:
                 kind="bug",
                 detail=detail,
                 attention=bool(needinfo),
-                extra={"needinfo": bool(needinfo), "cves": bug_cves(bug)},
+                extra={"needinfo": bool(needinfo), "cves": bug_cves(bug),
+                       # bugs with a needinfo for me are listed too; only assigned ones are mine
+                       "assigned": not email or bug.get("assigned_to") in (None, email)},
             )
         )
     return items

@@ -350,3 +350,67 @@ def test_ask_ai_prompt_is_inline(monkeypatch, tmp_path):
 
     asyncio.run(run())
     assert got == ["why", "done"]
+
+
+def test_mark_as_handled(monkeypatch, tmp_path):
+    import asyncio
+
+    from textual.widgets import Footer, TabbedContent
+
+    from dashboard import app as app_mod
+    from dashboard.app import Dashboard
+    from dashboard.config import load_config
+    from dashboard.screens import ConfirmScreen
+    from dashboard.store import Store
+
+    store = Store(":memory:")
+    store.set_cve_assignment({"CVE-2026-1": {"bug": "11", "title": "VUL-0: CVE-2026-1: kernel: x"}})
+    states = {"SL-16.0": "merged", "SL-16.1": "needed"}
+    handed = []
+
+    async def update(cfg, store_, cves, force=False, progress=None):
+        assert force and list(cves) == ["CVE-2026-1"]  # checked again first
+        store_.set_cve_branches("CVE-2026-1", [{"branch": b, "state": s} for b, s in states.items()])
+        return []
+
+    async def hand_back(cfg, bug):
+        handed.append(bug)
+
+    monkeypatch.setattr(app_mod.kernel, "update", update)
+    monkeypatch.setattr(app_mod.kernel, "hand_back", hand_back)
+    cfg = load_config(tmp_path / "config.toml")
+    app = Dashboard(cfg, store)
+    monkeypatch.setattr(app, "refresh_source", lambda name: None)
+    notes = []
+    monkeypatch.setattr(app, "notify", lambda message, **kw: notes.append(message))
+
+    def footer_actions():
+        return {key.action for key in app.screen.query_one(Footer).query("FooterKey")}
+
+    async def run():
+        async with app.run_test(size=(160, 40)) as pilot:
+            await pilot.pause()
+            assert "mark_handled" not in footer_actions()  # only on the CVEs tab
+            app.query_one(TabbedContent).active = "cves"
+            await pilot.pause()
+            assert "mark_handled" in footer_actions()
+            await pilot.press("h")  # SL-16.1 still needed: refused
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert handed == [] and "SL-16.1 needed" in notes[-1]
+            states["SL-16.1"] = "pushed"
+            await pilot.press("h")
+            for _ in range(100):
+                if isinstance(app.screen, ConfirmScreen):
+                    break
+                await pilot.pause(0.02)
+            assert isinstance(app.screen, ConfirmScreen)
+            await pilot.press("y")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+    asyncio.run(run())
+    assert handed == ["11"]
+    row = store.cve("CVE-2026-1")
+    assert row["mine"] == 0 and row["handled_at"]
+    assert "handed back" in notes[-1]

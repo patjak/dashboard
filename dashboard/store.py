@@ -65,7 +65,10 @@ CREATE TABLE IF NOT EXISTS cves (
     cvss       TEXT NOT NULL DEFAULT '',
     summary    TEXT NOT NULL DEFAULT '',   -- the script's verdict line
     output     TEXT NOT NULL DEFAULT '',   -- full script output
-    checked_at TEXT NOT NULL DEFAULT ''
+    checked_at TEXT NOT NULL DEFAULT '',
+    mine       INTEGER NOT NULL DEFAULT 1, -- its bug is assigned to me now
+    released_at TEXT NOT NULL DEFAULT '',  -- when it stopped being mine
+    handled_at TEXT NOT NULL DEFAULT ''    -- when I handed it back ("Mark as handled")
 );
 -- ... and the state per branch. pushed_at/merged_at come from git when known.
 CREATE TABLE IF NOT EXISTS cve_branches (
@@ -95,6 +98,16 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._add_columns("cves", {"mine": "INTEGER NOT NULL DEFAULT 1", "released_at": "TEXT NOT NULL DEFAULT ''",
+                                   "handled_at": "TEXT NOT NULL DEFAULT ''"})
+
+    def _add_columns(self, table: str, columns: dict[str, str]) -> None:
+        """Columns newer versions added to an existing database."""
+        have = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
+        with self.db:
+            for name, decl in columns.items():
+                if name not in have:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def close(self) -> None:
         self.db.close()
@@ -264,12 +277,29 @@ class Store:
         return [dict(r) for r in self.db.execute("SELECT * FROM cves ORDER BY cve DESC")]
 
     def save_cve(self, cve: str, **fields) -> None:
-        allowed = {k: v for k, v in fields.items() if k in ("bug", "title", "cvss", "summary", "output", "checked_at")}
+        allowed = {k: v for k, v in fields.items()
+                   if k in ("bug", "title", "cvss", "summary", "output", "checked_at", "mine", "released_at",
+                            "handled_at")}
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO cves (cve) VALUES (?)", (cve,))
             if allowed:
                 assignments = ", ".join(f"{k} = ?" for k in allowed)
                 self.db.execute(f"UPDATE cves SET {assignments} WHERE cve = ?", (*allowed.values(), cve))
+
+    def set_cve_assignment(self, mine: dict[str, dict]) -> None:
+        """Record which tracked CVEs are mine now (``mine``: {cve: {"bug", "title"}} of my current bugs).
+
+        New ones are added; ones no longer in ``mine`` are kept (to watch) but marked as not mine.
+        """
+        stamp = now()
+        with self.db:
+            for cve, info in mine.items():
+                self.db.execute("INSERT OR IGNORE INTO cves (cve) VALUES (?)", (cve,))
+                self.db.execute("UPDATE cves SET mine = 1, released_at = '', bug = ?, title = ? WHERE cve = ?",
+                                (info.get("bug", ""), info.get("title", ""), cve))
+            for row in self.db.execute("SELECT cve FROM cves WHERE mine = 1").fetchall():
+                if row["cve"] not in mine:
+                    self.db.execute("UPDATE cves SET mine = 0, released_at = ? WHERE cve = ?", (stamp, row["cve"]))
 
     def cve_branches(self, cve: str | None = None) -> list[dict]:
         if cve is None:

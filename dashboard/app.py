@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from rich.text import Text
@@ -96,6 +96,7 @@ class Dashboard(App):
         Binding("y", "yank", "Copy URL", show=False),
         Binding("c", "check_cves", "Check CVEs"),
         Binding("b", "backport", "Backport"),
+        Binding("h", "mark_handled", "Mark handled"),
         Binding("S", "settings", "Settings"),
         Binding("D", "doctor", "Doctor"),
         Binding("1", "tab('overview')", "Overview", show=False),
@@ -122,6 +123,7 @@ class Dashboard(App):
         self.cve_problems: list[str] = []  # from the last check, shown on the CVEs tab until the next one
         self.refreshing: set[str] = set()  # sources whose refresh hasn't finished
         self.obs_password_asked = False
+        self.known: set[str] = set()  # sources with real data (fetched or cached), even if empty
 
     # Layout
 
@@ -152,6 +154,11 @@ class Dashboard(App):
         """
         if action in self.MAIN_ACTIONS and len(self.screen_stack) > 1:
             return False
+        if action == "mark_handled":  # only means something on the CVEs tab
+            try:
+                return self.query_one(TabbedContent).active == "cves"
+            except Exception:
+                return False
         return True
 
     async def on_mount(self) -> None:
@@ -179,6 +186,7 @@ class Dashboard(App):
                 fetched, items = cached
                 self.items[name] = {i.key: i for i in items}
                 self.state[name] = f"cached {short_time(fetched)}"
+                self.known.add(name)
         self.populate_all()
         self.action_refresh()
         self.set_interval(AUTO_REFRESH_SECONDS, self.action_refresh)
@@ -318,6 +326,7 @@ class Dashboard(App):
             self.notify(f"{type(exc).__name__}: {exc}", title=label, severity="error", timeout=10)
         else:
             self.items[name] = {i.key: i for i in items}
+            self.known.add(name)
             self.store.save_cache(name, items)
             self.state[name] = short_time(datetime.now().astimezone().isoformat())
             self.populate_all()
@@ -333,6 +342,8 @@ class Dashboard(App):
         """CVEs of the bugs currently assigned to me: {cve: {"bug": ..., "title": ...}}."""
         cves = {}
         for item in self.items["bugzilla"].values():
+            if not item.extra.get("assigned", True):  # listed for a needinfo only
+                continue
             # Older caches predate extra["cves"]; the summary has them too.
             for cve in item.extra.get("cves") or kernel.CVE_RE.findall(item.title):
                 cves.setdefault(cve, {"bug": item.id, "title": item.title})
@@ -347,7 +358,7 @@ class Dashboard(App):
         if not self.config.kernel.enabled:
             self.notify(f"Set repo (and user) under [kernel] in {self.config.path}", title="CVE tracking is off",
                         severity="warning")
-        elif not self.items["bugzilla"]:
+        elif not self.items["bugzilla"] and not self.store.cves():
             self.notify("CVEs come from the bugs assigned to you; Bugzilla has none (yet).", severity="warning")
         elif self.jobs.running("cves"):
             self.notify("A CVE check is already running; its progress is shown at the bottom.")
@@ -357,8 +368,12 @@ class Dashboard(App):
     @work(group="cves", exclusive=True, exit_on_error=False)
     async def check_cves(self, force: bool = False) -> None:
         self.cves_checked = datetime.now()
-        cves = self.assigned_cves()
-        self.jobs.start("cves", "CVE check", f"{len(cves)} CVEs")
+        if "bugzilla" in self.known:  # without Bugzilla data, ownership stays as it was
+            self.store.set_cve_assignment(self.assigned_cves())
+        # Every CVE that was ever mine: ones I handed back may need me again.
+        cves = {row["cve"]: {"bug": row["bug"], "title": row["title"]} for row in self.store.cves()}
+        mine = sum(row["mine"] for row in self.store.cves())
+        self.jobs.start("cves", "CVE check", f"{mine} mine, {len(cves) - mine} watched")
         self.populate_cves(self.store.annotations())  # the tab shows ⟳
 
         def progress(text: str, done: int, total: int) -> None:
@@ -383,6 +398,72 @@ class Dashboard(App):
                         severity="error", timeout=30)
         self.populate_all()
         self.update_subtitle()
+
+    def action_mark_handled(self) -> None:
+        item = self.selected()
+        if not isinstance(item, Item) or item.source != "cves":
+            self.notify("Select a CVE on the CVEs tab first.", severity="warning")
+        elif item.extra["owner"]:
+            self.notify(f"{item.id} isn't assigned to you ({item.extra['owner']}); there's nothing to hand back.",
+                        severity="warning")
+        elif not item.extra["bug"]:
+            self.notify(f"{item.id} has no bug to hand back.", severity="warning")
+        elif self.jobs.running("cves"):
+            self.notify("A CVE check is running; try again when it's done.", severity="warning")
+        else:
+            self.mark_handled(item.id)
+
+    @work(group="cves", exclusive=True, exit_on_error=False)
+    async def mark_handled(self, cve: str) -> None:
+        """b2tf's "Mark as handled": only when every branch is pushed or merged, checked again first."""
+        row = self.store.cve(cve) or {}
+        bug = row.get("bug", "")
+        self.jobs.start("cves", "Mark as handled", f"checking {cve} again first…")
+
+        def progress(text: str, done: int, total: int) -> None:
+            self.jobs.update("cves", f"{cve}: {text}", done, total)
+
+        try:
+            errors = await kernel.update(self.config.kernel, self.store,
+                                         {cve: {"bug": bug, "title": row.get("title", "")}}, True, progress)
+        except Exception as exc:
+            errors = [f"{type(exc).__name__}: {exc}"]
+        finally:
+            self.jobs.finish("cves")
+        self.populate_cves(self.store.annotations())
+        self.update_detail()
+        if errors:
+            self.notify("Couldn't check it again, so it isn't handed back:\n" + "\n".join(errors),
+                        title=cve, severity="error", timeout=30)
+            return
+        branches = self.store.cve_branches(cve)
+        if missing := kernel.not_handled(branches):
+            self.notify("Not handled yet; every branch must be pushed or merged first:\n" + "\n".join(missing),
+                        title=cve, severity="warning", timeout=20)
+            return
+        listing = "\n".join(f"  {b['branch']}: {b['state']}" for b in branches)
+        sure = await self.push_screen_wait(ConfirmScreen(
+            f"Mark {cve} as handled?\n\n{listing}\n\nBug {bug} will be reassigned to {kernel.SENTINEL} "
+            "with a private comment \"All branches handled\" (scripts/python/modify-bugs --resolved-cve)."))
+        if not sure:
+            return
+        self.jobs.start("cves", "Mark as handled", f"updating bug {bug}…")
+        try:
+            await kernel.hand_back(self.config.kernel, bug)
+        except SourceError as exc:
+            self.notify(str(exc), title=cve, severity="error", timeout=30)
+            return
+        finally:
+            self.jobs.finish("cves")
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.store.save_cve(cve, mine=0, handled_at=stamp, released_at=stamp)
+        logs.log.info("marked %s (bug %s) as handled", cve, bug)
+        self.notify(f"Bug {bug} handed back to the security team. {cve} stays on the list, watched in case "
+                    "a branch needs it again.", title=cve)
+        self.populate_cves(self.store.annotations())
+        self.update_detail()
+        self.refreshing.add("bugzilla")
+        self.refresh_source("bugzilla")
 
     def cve_problem_text(self) -> Text | None:
         if not self.cve_problems:
@@ -453,9 +534,7 @@ class Dashboard(App):
         self.update_detail()
 
     def populate_cves(self, annotations) -> None:
-        # Without Bugzilla data there is nothing to filter by, so show everything tracked.
-        assigned = set(self.assigned_cves()) if self.items["bugzilla"] else None
-        items = kernel.cve_items(self.store, assigned, self.config.bugzilla.web_url)
+        items = kernel.cve_items(self.store, self.config.bugzilla.web_url)
         self.cve_items = {i.key: i for i in items}
         rows = []
         for item in items:
@@ -466,8 +545,14 @@ class Dashboard(App):
                 branches.append(f"{branch} {state}", style=kernel.STATE_STYLES.get(state, ""))
             if not item.extra["branches"]:
                 branches.append(item.status, style="dim")
-            title = Text(truncate(item.title.split(": ", 2)[-1], 60), style="bold" if item.attention else "")
-            rows.append((self.markers(item.key, item.attention, annotations), item.id,
+            owner = item.extra["owner"]
+            title = Text()
+            if owner:
+                title.append(f"[{owner}] ", style="dim italic")
+            title.append(truncate(item.title.split(": ", 2)[-1], 60),
+                         style="bold" if item.attention else "dim" if owner else "")
+            rows.append((self.markers(item.key, item.attention, annotations),
+                         Text(item.id, style="dim" if owner and not item.attention else ""),
                          item.extra["bug"], item.priority, branches, title))
         self.fill(self.table("cves"), rows, list(self.cve_items))
         tab = self.query_one(TabbedContent).get_tab("cves")
@@ -476,7 +561,9 @@ class Dashboard(App):
             tab.label = "CVEs (off)"
         else:
             busy = ", ⟳" if self.jobs.running("cves") else ""
-            tab.label = f"CVEs ({len(items)}{f', {attention}!' if attention else ''}{busy})"
+            mine = sum(not i.extra["owner"] for i in items)
+            watched = f" +{len(items) - mine} watched" if len(items) > mine else ""
+            tab.label = f"CVEs ({mine}{watched}{f', {attention}!' if attention else ''}{busy})"
 
     def populate_journal(self) -> None:
         """Recent journal entries: enough to review a multi-week report."""
@@ -577,6 +664,7 @@ class Dashboard(App):
     def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
         self.active_table().focus()
         self.update_detail()
+        self.refresh_bindings()  # keys that belong to one tab (h on CVEs)
 
     def update_detail(self) -> None:
         widget = self.query_one("#detail-text", Static)

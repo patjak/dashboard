@@ -63,6 +63,7 @@ repo = "~/suse/kernel/kernel-source"
 fetch = true             # git fetch origin before each check
 check_script = true      # run scripts/check-kernel-fix per CVE (slow; cached)
 refresh_hours = 6        # rerun check-kernel-fix for a CVE after this long
+watch_refresh_hours = 24 # the same for CVEs that were mine once (handed back or reassigned)
 # Backporting (b in the CVEs tab, B anywhere, or `dashboard backport`). Never pushes.
 # linux_git = ""        # upstream Linux clone; defaults to $LINUX_GIT
 branch_suffix = "-cves"  # commits go to the local branch <branch><suffix>
@@ -146,6 +147,7 @@ class KernelConfig:
     fetch: bool = True
     check_script: bool = True
     refresh_hours: float = 6
+    watch_refresh_hours: float = 24  # CVEs that are no longer mine are still watched, less often
     # Backporting
     linux_git: str = ""  # upstream Linux clone; default $LINUX_GIT
     branch_suffix: str = "-cves"  # local work branch: <branch><suffix>

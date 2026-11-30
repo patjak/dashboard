@@ -2,6 +2,8 @@ import asyncio
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from dashboard.config import KernelConfig
 from dashboard.sources import kernel
 from dashboard.store import Store
@@ -146,11 +148,11 @@ def test_update_end_to_end(tmp_path):
         ("bugzilla:2", "Pushed to for-next: SL-16.1"),
     }
 
-    items = {i.id: i for i in kernel.cve_items(store, set(cves), "https://bz")}
+    items = {i.id: i for i in kernel.cve_items(store, "https://bz")}
     assert items["CVE-2026-3333"].attention and items["CVE-2026-3333"].status == "needed"
     assert items["CVE-2026-2222"].status == "pushed" and not items["CVE-2026-2222"].attention
     assert items["CVE-2026-1111"].url == "https://bz/show_bug.cgi?id=1"
-    assert kernel.cve_items(store, {"CVE-2026-1111"}, "https://bz")[0].id == "CVE-2026-1111"
+    assert all(not i.extra["owner"] for i in items.values())  # all mine
 
     # Merge B upstream; the next run (script results cached) notices without re-running it.
     origin = tmp_path / "origin"
@@ -201,3 +203,53 @@ def test_unreadable_check_output_is_flagged():
     assert "no verdict line" in kernel.unreadable_check("CVE-1", kernel.parse_check("Security fix for CVE-1\n"))
     assert kernel.unreadable_check("CVE-1", kernel.parse_check(PUSHED_OUTPUT)) == ""
     assert kernel.unreadable_check("CVE-1", kernel.parse_check("NO ACTION NEEDED: all good\n")) == ""
+
+
+
+def test_cves_once_mine_stay_watched(tmp_path):
+    from dashboard.store import Store
+
+    store = Store(tmp_path / "db")
+    store.set_cve_assignment({"CVE-2026-1": {"bug": "1", "title": "one"}, "CVE-2026-2": {"bug": "2", "title": "two"},
+                              "CVE-2026-3": {"bug": "3", "title": "three"}})
+    for cve, state in (("CVE-2026-1", "merged"), ("CVE-2026-2", "needed"), ("CVE-2026-3", "pushed")):
+        store.set_cve_branches(cve, [{"branch": "SL-16.0", "state": state}])
+    # Bug 3 handed back by me, bug 2 taken by someone else: only 1 is mine now.
+    store.save_cve("CVE-2026-3", handled_at="2026-11-30T10:00:00+00:00")
+    store.set_cve_assignment({"CVE-2026-1": {"bug": "1", "title": "one"}})
+    items = {i.id: i for i in kernel.cve_items(store, "https://bz")}
+    assert list(items) [0] == "CVE-2026-1" and set(items) == {"CVE-2026-1", "CVE-2026-2", "CVE-2026-3"}
+    assert items["CVE-2026-1"].extra["owner"] == ""
+    assert items["CVE-2026-2"].extra["owner"] == "reassigned" and not items["CVE-2026-2"].attention
+    assert items["CVE-2026-3"].extra["owner"] == "handed back" and not items["CVE-2026-3"].attention
+    assert "Handed back to the security team 2026-11-30" in items["CVE-2026-3"].detail
+    # A new branch needs the fix of the CVE I handed back: it wants me again.
+    store.set_cve_branches("CVE-2026-3", [{"branch": "SL-16.0", "state": "pushed"},
+                                          {"branch": "SL-16.1", "state": "needed"}])
+    assert next(i for i in kernel.cve_items(store, "https://bz") if i.id == "CVE-2026-3").attention
+    # Reassigned to me again: mine, and no longer "handed back".
+    store.set_cve_assignment({"CVE-2026-3": {"bug": "3", "title": "three"}})
+    assert next(i for i in kernel.cve_items(store, "https://bz") if i.id == "CVE-2026-3").extra["owner"] == ""
+
+
+def test_not_handled():
+    assert kernel.not_handled([]) and "no branches" in kernel.not_handled([])[0]
+    assert kernel.not_handled([{"branch": "A", "state": "merged"}, {"branch": "B", "state": "pushed"}]) == []
+    assert kernel.not_handled([{"branch": "A", "state": "merged"}, {"branch": "B", "state": "maybe"},
+                               {"branch": "C", "state": "needed"}]) == ["B maybe", "C needed"]
+
+
+def test_hand_back_runs_modify_bugs(tmp_path):
+    from dashboard.config import KernelConfig
+
+    repo = tmp_path / "ks"
+    (repo / "scripts/python").mkdir(parents=True)
+    script = repo / "scripts/python/modify-bugs"
+    script.write_text(f"#!/bin/sh\necho \"$@\" > {tmp_path}/args\n")
+    script.chmod(0o755)
+    cfg = KernelConfig(repo=str(repo))
+    asyncio.run(kernel.hand_back(cfg, "1281143"))
+    assert (tmp_path / "args").read_text().split() == ["-B", "1281143", "--resolved-cve"]
+    script.write_text("#!/bin/sh\necho 'Failed to update bugs... {1}: denied' >&2\nexit 1\n")
+    with pytest.raises(kernel.SourceError, match="Failed to update bugs"):
+        asyncio.run(kernel.hand_back(cfg, "1"))
