@@ -224,7 +224,7 @@ def test_backport_flow(world):
     assert [o.result for o in outcomes] == ["committed", "skipped"]
     assert ui.questions[0][1] == ["y", "v", "b", "s", "a"]
     # The failure offers the missing prerequisite P first, then keep.
-    assert ui.questions[2][1][:2] == ["p", "k"]
+    assert ui.questions[2][1][:3] == ["p", "e", "k"]
     assert any("prerequisite?" in line and world["p"][:12] in line and "[missing]" in line for line in ui.lines)
     assert any(line.startswith("VIEW") for line in ui.lines)
     assert any("FAILED" in line for line in ui.lines)  # the hunk report
@@ -699,7 +699,7 @@ def test_compile_check_on_a_clean_apply(world):
     assert any("doesn't compile" in line for line in ui.lines)
     # Errors are shown relative to the tree.
     assert any(line.strip() == "drivers/foo.c:3:5: error: broken code" for line in ui.lines)
-    assert ui.questions[0][1][0] == "k" and "y" in ui.questions[0][1]  # keep first; commit anyway still there
+    assert ui.questions[0][1][:2] == ["e", "k"] and "y" in ui.questions[0][1]  # edit first; commit anyway still there
     assert outcomes[0].result == "skipped"
 
     # A patch that builds says so.
@@ -716,7 +716,7 @@ def test_compile_errors_go_to_the_assistant(world):
     git(linux, "tag", "v7.1-rc5")
     porter, ui, fake = ai_porter(world, [FakeOllama.call("give_up", reason="needs a new API")], ["i", "", "s"])
     asyncio.run(porter.backport([f]))
-    assert ui.questions[0][1][:2] == ["i", "k"]
+    assert ui.questions[0][1][:3] == ["i", "e", "k"]
     brief = fake.requests[0]["messages"][1]["content"]
     assert "applies but doesn't compile" in brief and "error: broken code" in brief
 
@@ -1035,3 +1035,61 @@ def test_backport_screen_escape_aborts_a_running_step(monkeypatch, tmp_path):
             assert app.screen is not screen
 
     asyncio.run(run())
+
+
+class EditingUi(FakeUi):
+    """FakeUi whose "editor" applies ``edits`` (functions on the patch text) one per call."""
+
+    def __init__(self, answers, edits):
+        super().__init__(answers)
+        self.edits = list(edits)
+        self.edited = []
+
+    async def edit(self, path):
+        if not self.edits:
+            return False  # no editor
+        text = path.read_text()
+        self.edited.append(text)
+        path.write_text(self.edits.pop(0)(text))
+        return True
+
+
+def test_edit_by_hand_then_commit(world):
+    fix = lambda text: text.replace("-bar line number 5\n", f"-{OLD5}")  # noqa: E731
+    ui = EditingUi(["e", "c"], [fix])
+    porter = backport.Backporter(world["cfg"], "SL-16.0", ui, refs="CVE-2026-1 bsc#42", fetch=False)
+    outcomes = asyncio.run(porter.backport([world["b"]]))
+    assert [o.result for o in outcomes] == ["committed"] and "edited by hand" in outcomes[0].detail
+    assert "e" in ui.questions[0][1] and ui.questions[1][1][0] == "c"  # applies now: commit offered first
+    assert any("Your version applies." in line for line in ui.lines)
+    wt = porter.worktree
+    assert git(wt, "status", "--porcelain") == ""
+    committed = git(wt, "show", "HEAD", "--", "patches.suse")
+    assert f"+-{OLD5}" in committed
+
+
+def test_edit_by_hand_discard_and_no_editor(world):
+    broken = lambda text: text.replace("+bar line number 5 fixed", "+garbage")  # noqa: E731
+    ui = EditingUi(["e", "d", "s"], [lambda text: "not a patch at all\n"])
+    porter = backport.Backporter(world["cfg"], "SL-16.0", ui, refs="CVE-2026-1 bsc#42", fetch=False)
+    outcomes = asyncio.run(porter.backport([world["b"]]))
+    assert [o.result for o in outcomes] == ["skipped"]
+    edited = ui.questions[1]
+    assert edited[0].endswith("edited by hand") and "c" not in edited[1]  # doesn't apply: no commit
+    assert any("Your edits were discarded." in line for line in ui.lines)
+    assert ui.questions[2][0] == ui.questions[0][0]  # back to the first menu
+    # No editor at all: the patch stays in the worktree, as "keep".
+    ui = EditingUi(["e"], [])
+    porter = backport.Backporter(world["cfg"], "SL-16.0", ui, refs="CVE-2026-1 bsc#42", fetch=False)
+    outcomes = asyncio.run(porter.backport([world["b"]]))
+    assert [o.result for o in outcomes] == ["kept"]
+    assert any("No editor could be started" in line for line in ui.lines)
+
+
+def test_editor_command(monkeypatch, tmp_path):
+    monkeypatch.setenv("VISUAL", "")
+    monkeypatch.setenv("EDITOR", "vi")
+    f = tmp_path / "x.patch"
+    assert backport.editor_command("", f)[-1] == str(f)
+    assert backport.editor_command("sh -c 'true' {file}", f) == ["sh", "-c", "true", str(f)]
+    assert backport.editor_command("no-such-editor", f) is None

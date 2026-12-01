@@ -929,7 +929,7 @@ async def cve_plan(config: Config, store: Store, cve: str) -> backport.CvePlan:
 
 
 def run_backport(config: Config, store: Store, args: argparse.Namespace) -> int:
-    ui = backport.ConsoleUi(config.kernel.viewer, config.kernel.diff_viewer)
+    ui = backport.ConsoleUi(config.kernel.viewer, config.kernel.diff_viewer, config.kernel.editor)
     if not config.kernel.path.joinpath(".git").exists():
         print(f"No kernel-source checkout at {config.kernel.path}; set [kernel] repo", file=sys.stderr)
         return 2

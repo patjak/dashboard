@@ -193,6 +193,16 @@ dashboard backport -b SL-16.0 --refs "CVE-… bsc#…" 960c4a8069bf [more hashes
   - **keep**: leave the patch in the worktree to fix by hand, and stop.
   - **skip** or **abort**.
 - `--yes` commits what applies and skips the rest.
+- **Edit by hand** (`e`, on a patch that fails, doesn't compile, or after the
+  AI's adaptation):
+  1. The patch opens in your editor (`editor` in Settings; otherwise
+     `$VISUAL`, `$EDITOR`, nvim, vim or vi).
+  2. When you quit the editor, it's checked again: does it apply, does it
+     compile.
+  3. Then you choose: commit, edit again, view, keep it in the worktree for
+     later, or discard your edits (the previous version comes back).
+
+  `k` keeps the patch in the worktree without opening an editor.
 - **Questions** come as a list. Use ↑/↓ and Enter, or press an answer's key.
 - **Backing out:**
   - Esc at any question asks "Abort the backport?" (the default is to go

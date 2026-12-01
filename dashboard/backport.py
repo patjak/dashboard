@@ -72,6 +72,10 @@ class Ui(Protocol):
         """Show two files side by side (read-only)."""
         ...
 
+    async def edit(self, path: Path) -> bool:
+        """Open ``path`` in the user's editor and wait for it; False if no editor could run."""
+        ...
+
 
 @dataclass
 class Outcome:
@@ -728,10 +732,11 @@ class Backporter:
                         self.ui.log(f"    {line}", "red")
                     choices = [("y" if k == "y" else k, "commit anyway" if k == "y" else label)
                                for k, label in choices]
-                    choices.insert(1 if helper and helper["missing"] else 0, ("k", "keep for fixing by hand"))
+                    at = 1 if helper and helper["missing"] else 0
+                    choices[at:at] = [("e", "edit by hand"), ("k", "keep in the worktree for later")]
                     if helper and self.ollama and self.ollama.assistant_model and not self.assume_yes:
-                        choices.insert(choices.index(("k", "keep for fixing by hand")), ("i", "AI adapt"))
-                    default = "p" if helper and helper["missing"] else "k"
+                        choices.insert(choices.index(("e", "edit by hand")), ("i", "AI adapt"))
+                    default = "p" if helper and helper["missing"] else "e"
         else:
             if not check.own_ok and (alt := await self.find_alt_commit(sha, subject)):
                 path, other = alt
@@ -743,9 +748,9 @@ class Backporter:
                     await self.use_alt_commit(path, sha)
                     return Outcome(sha, subject, "alt-commit", path)
                 return Outcome(sha, subject, "skipped")
-            choices = [("k", "keep for fixing by hand"), ("v", "view"), ("b", "blacklist"), ("s", "skip"),
-                       ("a", "abort")]
-            default = "k"
+            choices = [("e", "edit by hand"), ("k", "keep in the worktree for later"), ("v", "view"),
+                       ("b", "blacklist"), ("s", "skip"), ("a", "abort")]
+            default = "e"
             if not check.own_ok and not self.assume_yes:
                 helper = await self.helper_for(name, sha, check.report)
                 if helper and helper["missing"]:
@@ -762,6 +767,12 @@ class Backporter:
             if key == "v":
                 await self.view(sha, name)
                 continue
+            if key == "e":
+                patch_path = self.worktree / "patches.suse" / name
+                outcome = await self.hand_edit(name, sha, subject, patch_path.read_text(errors="replace"))
+                if outcome:
+                    return outcome
+                continue  # edits discarded: back to the menu
             if key == "i":
                 previous = ("The upstream patch applies but doesn't compile:\n" + "\n".join(compile_errors)
                             if compile_errors else "")
@@ -929,6 +940,12 @@ class Backporter:
                 if key == "s":
                     await self.side_by_side(ws, sha, patch_path)
                     continue
+                if key == "e":
+                    adapted = patch_path.read_text(errors="replace")
+                    outcome = await self.hand_edit(name, sha, subject, adapted, f"adapted by AI: {result.note}")
+                    if outcome:
+                        return outcome
+                    continue  # edits discarded: the AI's version is back
                 if key != "v":
                     break
                 dropped_text = "".join(f"{file} #{n} ({function}): {reason}\n"
@@ -943,14 +960,64 @@ class Backporter:
                 except BackportError as exc:
                     return Outcome(sha, subject, "kept", f"commit failed, left in the worktree: {exc}")
                 return Outcome(sha, subject, "adapted", f"patches.suse/{name}: {result.note}")
-            if key == "e":
-                return Outcome(sha, subject, "kept",
-                               f"adapted patches.suse/{name} is in {self.worktree}; review, fix and commit it "
-                               "with ./scripts/log")
             if key == "r":
                 hint = (await self.text("Hint for the next try:")).strip()
                 continue
             patch_path.write_text(original)
+            return None
+
+    async def hand_edit(self, name: str, sha: str, subject: str, original: str,
+                        note: str = "") -> Outcome | None:
+        """Edit the patch in the user's editor, check it again, and commit it, keep it or discard the edits.
+
+        Returns the outcome, or None when the edits were discarded (``original`` is back).
+        """
+        path = self.worktree / "patches.suse" / name
+        while True:
+            self.ui.log(f"  editing patches.suse/{name}…", "dim")
+            if not await self.ui.edit(path):
+                self.ui.log("  No editor could be started: set editor in Settings (S), or $EDITOR.", "bold red")
+                return Outcome(sha, subject, "kept", f"patches.suse/{name} is in series.conf in {self.worktree}; "
+                               "fix it, then commit with ./scripts/log")
+            check = await self.check_applies(name)
+            for line in check.report:
+                self.ui.log(f"    {line}", "green" if check.applies else "red" if "FAILED" in line else "")
+            errors: list[str] = []
+            if check.applies:
+                self.ui.log("  Your version applies.", "green")
+                if self.cfg.compile:
+                    from dashboard.backport_ai import split_patch
+
+                    _, files = split_patch(path.read_text(errors="replace"))
+                    ok, errors = await self.compile_files([f.path for f in files])
+                    self.ui.log("  It compiles." if ok else "  It doesn't compile:", "green" if ok else "bold red")
+                    for line in errors:
+                        self.ui.log(f"    {line}", "red")
+            else:
+                self.ui.log("  Your version doesn't apply yet.", "bold red")
+            good = check.applies and not errors
+            choices = ([("c", "commit" if good else "commit anyway")] if check.applies else []) + [
+                ("e", "edit again"), ("v", "view"), ("k", "keep in the worktree for later"),
+                ("d", "discard my edits")]
+            while True:
+                key = await self.ask(f"{sha[:12]} edited by hand", choices, "c" if good else "e")
+                if key != "v":
+                    break
+                await self.view(sha, name)
+            if key == "e":
+                continue
+            if key == "c":
+                try:
+                    await self.commit_patch(name)
+                except BackportError as exc:
+                    return Outcome(sha, subject, "kept", f"commit failed, left in the worktree: {exc}")
+                return Outcome(sha, subject, "committed",
+                               f"patches.suse/{name}, edited by hand" + (f" ({note})" if note else ""))
+            if key == "k":
+                return Outcome(sha, subject, "kept", f"patches.suse/{name} is in series.conf in {self.worktree}; "
+                               "fix it, then commit with ./scripts/log")
+            path.write_text(original)
+            self.ui.log("  Your edits were discarded.", "yellow")
             return None
 
     async def side_by_side(self, ws, sha: str, patch_path: Path) -> None:
@@ -1125,6 +1192,26 @@ def diff_command(template: str, left: Path, right: Path) -> list[str] | None:
     return [a.replace("{left}", str(left)).replace("{right}", str(right)) for a in argv]
 
 
+def editor_command(template: str, path: Path) -> list[str] | None:
+    """The editor for a file: ``template`` ("nvim", "emacs -nw {file}"), else $VISUAL, $EDITOR, nvim, vim, vi."""
+    fallback = next((e for e in ("nvim", "vim", "vi") if shutil.which(e)), "vi")
+    argv = shlex.split(template or os.environ.get("VISUAL") or os.environ.get("EDITOR") or fallback)
+    if not argv or not shutil.which(argv[0]):
+        return None
+    if not any("{file}" in a for a in argv):
+        argv.append("{file}")
+    return [a.replace("{file}", str(path)) for a in argv]
+
+
+def run_editor(argv: list[str]) -> bool:
+    """Run the editor on the terminal; True if it ran (whatever it exits with: vim's :cq is fine)."""
+    try:
+        subprocess.run(argv)
+        return True
+    except OSError:
+        return False
+
+
 def run_command(argv: list[str]) -> bool:
     try:
         return subprocess.run(argv).returncode == 0
@@ -1182,12 +1269,13 @@ async def read_line(prompt: str) -> str:
 class ConsoleUi:
     """Terminal prompts for `dashboard backport`."""
 
-    def __init__(self, viewer: str = "tig", diff_viewer: str = ""):
+    def __init__(self, viewer: str = "tig", diff_viewer: str = "", editor: str = ""):
         from rich.console import Console
 
         self.console = Console(highlight=False)
         self.viewer = viewer_command(viewer)
         self.diff_viewer = diff_viewer
+        self.editor = editor
 
     def log(self, text: str, style: str = "") -> None:
         self.console.print(text, style=style or None, markup=False)
@@ -1213,6 +1301,10 @@ class ConsoleUi:
         if self.viewer and await asyncio.to_thread(run_viewer, self.viewer, text):
             return
         await asyncio.to_thread(pydoc.pager, text)
+
+    async def edit(self, path: Path) -> bool:
+        argv = editor_command(self.editor, path)
+        return bool(argv) and await asyncio.to_thread(run_editor, argv)
 
     async def compare(self, title: str, left: Path, right: Path) -> None:
         import pydoc

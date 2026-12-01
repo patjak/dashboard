@@ -392,7 +392,10 @@ def test_mark_as_handled(monkeypatch, tmp_path):
             await pilot.pause()
             assert "mark_handled" not in footer_actions()  # only on the CVEs tab
             app.query_one(TabbedContent).active = "cves"
-            await pilot.pause()
+            for _ in range(50):  # the footer redraws after the tab switch
+                if "mark_handled" in footer_actions():
+                    break
+                await pilot.pause(0.02)
             assert "mark_handled" in footer_actions()
             await pilot.press("h")  # SL-16.1 still needed: refused
             await app.workers.wait_for_complete()
