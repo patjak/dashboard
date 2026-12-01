@@ -285,3 +285,58 @@ def test_bugzilla_comments_keep_their_text_private_too():
     acts = comment_activities({"id": 1, "summary": "S"}, comments, "me@suse.com", start,
                               datetime(2026, 11, 30, tzinfo=timezone.utc))
     assert [(a.text, a.detail) for a in acts] == [("Commented", "Because the lock is taken twice.")]
+
+
+def test_kernel_history_only_for_the_ai(monkeypatch, tmp_path):
+    import asyncio
+    from datetime import date
+
+    from dashboard import ai
+    from dashboard.config import load_config
+    from dashboard.models import Activity
+    from dashboard.sources import kernel
+    from dashboard.store import Store
+
+    cfg = load_config(tmp_path / "config.toml")
+    repo = tmp_path / "ks"
+    (repo / ".git").mkdir(parents=True)
+    cfg.kernel.repo, cfg.kernel.user = str(repo), "me"
+    store = Store(":memory:")
+    store.set_cve_assignment({"CVE-2026-1": {"bug": "11", "title": "VUL-0: CVE-2026-1: kernel: x"}})
+    period = report.parse_period("2026-W48", date(2026, 11, 30))
+
+    async def collect(config, store_, period_):
+        return [Activity("jira:PED-7", "PED-7", "Feature", "2026-11-24T10:00:00+00:00", "Commented",
+                         detail="Backports are in.")], [], []
+
+    async def history(cfg_, start, end):
+        return [kernel.KernelCommit("i2c: Use polling (jsc#PED-7).", ["jsc#PED-7"], {"SL-16.1": "merged"},
+                                    "2026-11-25T10:00:00+00:00"),
+                kernel.KernelCommit("drm/x: Fix y (CVE-2026-1 bsc#11).", ["CVE-2026-1", "bsc#11"],
+                                    {"SL-16.0": "for-next"}, "2026-11-25T10:00:00+00:00"),
+                kernel.KernelCommit("blacklist.conf: Revert z", [], {"SL-16.1": "for-next"},
+                                    "2026-11-26T10:00:00+00:00")]
+
+    prompts = {}
+
+    async def write_descriptions(cfg_, items, progress=None, transport=None):
+        prompts.update(items)
+        # The AI writes for PED-7 and Bug 11 but fails on the kernel-source catch-all.
+        return {i: f"described {label}" for i, (label, _) in enumerate(items) if "Kernel" not in label}, []
+
+    monkeypatch.setattr(report, "collect", collect)
+    monkeypatch.setattr(report.kernel, "history", history)
+    monkeypatch.setattr(ai, "write_descriptions", write_descriptions)
+
+    plain, _ = asyncio.run(report.generate(cfg, store, period))
+    assert "i2c" not in plain and "Bug 11" not in plain and "Kernel backports" not in plain
+
+    text, errors = asyncio.run(report.generate(cfg, store, period, use_ai=True))
+    assert errors == []
+    assert "My kernel-source commits this period" in prompts["PED-7"]
+    assert "- i2c: Use polling (jsc#PED-7). [SL-16.1 (merged)]" in prompts["PED-7"]
+    assert "drm/x: Fix y (CVE-2026-1 bsc#11). [SL-16.0 (for-next)]" in prompts["Bug 11"]
+    assert "blacklist.conf: Revert z" in prompts["Kernel backports and maintenance (kernel-source)"]
+    assert "described PED-7" in text and "described Bug 11" in text
+    assert "[Bug 11] VUL-0: CVE-2026-1" in text  # a new entry, titled from the tracked CVE
+    assert "Kernel backports" not in text  # AI-only entry without a description: left out

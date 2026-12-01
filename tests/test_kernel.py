@@ -253,3 +253,38 @@ def test_hand_back_runs_modify_bugs(tmp_path):
     script.write_text("#!/bin/sh\necho 'Failed to update bugs... {1}: denied' >&2\nexit 1\n")
     with pytest.raises(kernel.SourceError, match="Failed to update bugs"):
         asyncio.run(kernel.hand_back(cfg, "1"))
+
+
+def test_history_of_my_commits(tmp_path):
+    from datetime import datetime, timezone
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git(origin, "init", "-q", "-b", "SL-16.1")
+    git(origin, "commit", "-q", "--allow-empty", "-m", "base", date="2026-11-01T10:00:00+00:00")
+    # Merged into SL-16.1 during the week: a CVE fix and a Jira feature backport.
+    git(origin, "commit", "-q", "--allow-empty", "-m", "drm/x: Fix y (CVE-2026-1111 bsc#11).",
+        date="2026-11-24T10:00:00+00:00")
+    git(origin, "checkout", "-q", "-b", "users/me/SL-16.1/for-next")
+    git(origin, "commit", "-q", "--allow-empty", "-m", "i2c: Use polling (jsc#PED-7).",
+        date="2026-11-25T10:00:00+00:00")
+    git(origin, "commit", "-q", "--allow-empty", "-m", "blacklist.conf: not applicable",
+        date="2026-11-26T10:00:00+00:00")
+    git(origin, "commit", "-q", "--allow-empty", "-m", "too late (git-fixes).", date="2026-12-01T10:00:00+00:00")
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "someone else's"], cwd=origin, check=True,
+                   env={"GIT_AUTHOR_NAME": "o", "GIT_AUTHOR_EMAIL": "o@suse.de", "GIT_COMMITTER_NAME": "o",
+                        "GIT_COMMITTER_EMAIL": "o@suse.de", "GIT_AUTHOR_DATE": "2026-11-25T10:00:00+00:00",
+                        "GIT_COMMITTER_DATE": "2026-11-25T10:00:00+00:00", "HOME": str(origin),
+                        "PATH": "/usr/bin:/bin"})
+    clone = tmp_path / "ks"
+    git(tmp_path, "clone", "-q", str(origin), str(clone))
+    git(clone, "config", "user.email", "me@suse.de")
+    cfg = KernelConfig(repo=str(clone), user="me")
+    start, end = datetime(2026, 11, 23, tzinfo=timezone.utc), datetime(2026, 11, 30, tzinfo=timezone.utc)
+    found = asyncio.run(kernel.history(cfg, start, end))
+    got = {c.subject: (c.tags, c.branches) for c in found}
+    assert got == {
+        "drm/x: Fix y (CVE-2026-1111 bsc#11).": (["CVE-2026-1111", "bsc#11"], {"SL-16.1": "merged"}),
+        "i2c: Use polling (jsc#PED-7).": (["jsc#PED-7"], {"SL-16.1": "for-next"}),
+        "blacklist.conf: not applicable": ([], {"SL-16.1": "for-next"}),
+    }

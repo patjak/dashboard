@@ -45,7 +45,10 @@ is a package change in the Open Build Service. "needinfo" is a request \
 for information on a bug. Kernel CVE fixes are backported to SUSE kernel \
 branches (SL-16.0, SL-16.1, SLE15-SP7, fixes/linux-6.4, ...): "Pushed to \
 for-next: <branch>" means the backport was submitted for that branch, \
-"Merged into: <branch>" means it was accepted there."""
+"Merged into: <branch>" means it was accepted there. kernel-source commits \
+are my changes to SUSE kernel branches: a commit adding a patch (its \
+subject is the upstream patch's) is a backport; "blacklist.conf:" commits \
+record upstream fixes deliberately not backported."""
 
 class OllamaUnavailable(SourceError):
     """The server or model can't be used at all; no point trying further items."""
@@ -59,13 +62,16 @@ SCHEMA = {
 
 
 def item_prompt(ref: str, title: str, rating: str, activity: list[str], notes: list[str],
-                context: list[str], comments: list[str] = ()) -> str:
+                context: list[str], comments: list[str] = (), kernel: list[str] = ()) -> str:
     parts = [f"Item: {f'[{ref}] ' if ref else ''}{title}".rstrip(), f"Report status: {rating}"]
     if notes:
         parts.append("My notes on the work this period:\n" + "\n".join(f"- {n}" for n in notes))
     if comments:
         parts.append("My comments on the item this period (oldest first):\n"
                      + "\n".join(f"- {c}" for c in comments))
+    if kernel:
+        parts.append("My kernel-source commits this period (patch subject [branch (for-next = pushed, "
+                     "waiting to be merged; merged = in the branch)]):\n" + "\n".join(f"- {k}" for k in kernel))
     if activity:
         parts.append("Recorded activity this period:\n" + "\n".join(f"- {a}" for a in activity))
     if context:

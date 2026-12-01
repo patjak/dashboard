@@ -371,6 +371,53 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
     return errors
 
 
+# My work in kernel-source, for the report's AI
+
+TAG_RE = re.compile(r"\b(bsc#\d+|jsc#[A-Z][A-Z0-9]*-\d+|CVE-\d{4}-\d{4,})\b")
+
+
+@dataclass
+class KernelCommit:
+    subject: str  # the commit's subject, e.g. "drm/foo: Fix bar (CVE-… bsc#…)."
+    tags: list[str]  # bsc#…, jsc#…, CVE-… named in it
+    branches: dict[str, str]  # branch -> "for-next" (pushed, not merged yet) or "merged"
+    date: str = ""  # commit date (ISO)
+
+
+async def history(cfg: KernelConfig, start: datetime, end: datetime) -> list[KernelCommit]:
+    """My commits on origin within [start, end): pushed to my user branches or merged into release branches.
+
+    The same patch on several branches is one entry. Only refs are read (no fetch, nothing changed).
+    """
+    email = (await run(cfg, "git", "config", "user.email")).strip()
+    if not email:
+        raise SourceError("kernel: no git user.email in kernel-source; can't tell which commits are mine")
+    prefix = f"refs/remotes/origin/users/{cfg.user}/"
+    mine = (await run(cfg, "git", "for-each-ref", "--format=%(refname)", prefix)).split()
+    refs: dict[str, tuple[str, str]] = {}  # ref -> (branch, state)
+    for ref in mine:
+        branch = ref[len(prefix):].rsplit("/", 1)[0]  # users/me/SL-16.1/for-next, users/me/SL-16.1/topic
+        refs[ref[len("refs/remotes/"):]] = (branch, "for-next")
+    releases = await existing_refs(cfg, sorted({f"origin/{b}" for b, _ in refs.values()}))
+    for ref in releases:
+        refs[ref] = (ref[len("origin/"):], "merged")
+    commits: dict[str, KernelCommit] = {}
+    for ref, (branch, state) in refs.items():
+        out = await run(cfg, "git", "log", "--no-merges", f"--author={email}", f"--since={start.isoformat()}",
+                        f"--until={end.isoformat()}", "--format=%cI%x09%s", ref, "--", timeout=300)
+        for line in out.splitlines():
+            date, _, subject = line.partition("\t")
+            subject = subject.strip()
+            if not subject:
+                continue
+            c = commits.setdefault(subject, KernelCommit(subject, list(dict.fromkeys(TAG_RE.findall(subject))), {},
+                                                        date))
+            if c.branches.get(branch) != "merged":
+                c.branches[branch] = state
+            c.date = min(c.date, date)
+    return sorted(commits.values(), key=lambda c: c.date)
+
+
 # Display
 
 STATE_STYLES = {"needed": "bold red", "maybe": "yellow", "pushed": "cyan", "merged": "green"}

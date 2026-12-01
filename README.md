@@ -82,6 +82,19 @@ and details, and your local notes on it. It's asked to say what the
 comments show was found, done or proposed, not to retell them.
 Items the model fails on keep their plain activity lines.
 
+It also gets your **kernel-source history** for the period:
+
+- **Which commits:** yours on origin, either pushed to
+  `users/<you>/<branch>/…` (shown as for-next) or merged into `<branch>`.
+  They're dated by commit date, so a patch counts in the week it was
+  committed, rebased or pushed.
+- **Where they go:** under the bug or Jira issue their `bsc#`, `jsc#` or
+  CVE tag names. Items not otherwise in the report are added for the AI.
+  Other commits (git-fixes, `blacklist.conf`, …) go to one "Kernel
+  backports and maintenance" item.
+- **Not in the plain draft:** the history is only for the AI. An item it
+  added is left out if the AI writes nothing for it.
+
 ```toml
 [ollama]
 url = "http://localhost:11434"

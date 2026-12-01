@@ -21,7 +21,7 @@ from pathlib import Path
 from dashboard import ai
 from dashboard.config import Config
 from dashboard.models import RATINGS, Activity, Item, JournalEntry, parse_time, excerpt
-from dashboard.sources import bugzilla, jira, obs
+from dashboard.sources import bugzilla, jira, kernel, obs
 from dashboard.store import Store
 
 DEFAULT_HEADER = "work report - {name} - {weeks}"
@@ -142,6 +142,8 @@ class Entry:
     actions: list[str] = field(default_factory=list)  # the same without comments (for the AI)
     comments: list[str] = field(default_factory=list)  # my comments in full (for the AI)
     notes: list[str] = field(default_factory=list)  # my journal entries
+    kernel: list[str] = field(default_factory=list)  # my kernel-source commits (only for the AI)
+    ai_only: bool = False  # made from kernel-source history alone: dropped if the AI writes nothing
     description: str = ""  # written by the AI; replaces activity and notes
     first: datetime | None = None
 
@@ -276,6 +278,56 @@ async def collect(config: Config, store: Store, period: Period) -> tuple[list[Ac
     return activities, store.journal(utc_iso(start), utc_iso(end)), errors
 
 
+KERNEL_OTHER = "kernel:other"  # my kernel-source commits naming no bug or Jira issue
+
+
+def kernel_line(c: kernel.KernelCommit) -> str:
+    where = ", ".join(f"{b} ({s})" for b, s in sorted(c.branches.items()))
+    return f"{c.subject.lstrip('- ')} [{where}]"
+
+
+def attach_kernel(entries: list[Entry], commits: list[kernel.KernelCommit], store: Store,
+                  cached: dict[str, Item]) -> list[Entry]:
+    """File my kernel-source commits under the entries they reference (bsc#, jsc#, CVE), for the AI.
+
+    Commits for items not in the report yet get new entries (marked ai_only); the rest
+    (git-fixes, blacklist.conf, ...) go to one "kernel-source" entry.
+    """
+    by_key = {e.key: e for e in entries}
+
+    def target(c: kernel.KernelCommit) -> tuple[str, str, str]:
+        for tag in c.tags:
+            if tag.startswith("bsc#"):
+                bug = tag[4:]
+                title = (cached.get(f"bugzilla:{bug}") or Item("", "", "")).title
+                title = title or next((r["title"] for r in store.cves() if r["bug"] == bug), "")
+                return f"bugzilla:{bug}", f"Bug {bug}", title
+            if tag.startswith("jsc#"):
+                key = tag[4:]
+                return f"jira:{key}", key, (cached.get(f"jira:{key}") or Item("", "", "")).title
+        for tag in c.tags:
+            if tag.startswith("CVE-") and (row := store.cve(tag)) and row["bug"]:
+                return f"bugzilla:{row['bug']}", f"Bug {row['bug']}", row["title"]
+        return KERNEL_OTHER, "", "Kernel backports and maintenance (kernel-source)"
+
+    for c in commits:
+        key, ref, title = target(c)
+        if key not in by_key:
+            by_key[key] = Entry(key=key, ref=ref, title=title or c.subject, ai_only=True,
+                                first=parse_time(c.date))
+            entries.append(by_key[key])
+        by_key[key].kernel.append(kernel_line(c))
+    return sorted(entries, key=lambda e: SECTION_ORDER.index(e.rating))  # stable: new ones last in a section
+
+
+def cached_items(store: Store) -> dict[str, Item]:
+    found: dict[str, Item] = {}
+    for name in ACTIVITY_SOURCES:
+        if cached := store.load_cache(name):
+            found.update((i.key, i) for i in cached[1])
+    return found
+
+
 def attention_keys(store: Store) -> set[str]:
     keys = set()
     for name in ACTIVITY_SOURCES:
@@ -308,13 +360,10 @@ def item_context(store: Store, entry: Entry, cached: dict[str, Item]) -> list[st
 async def describe_with_ai(config: Config, store: Store, entries: list[Entry],
                            progress: Callable[[int, int], None] | None = None) -> list[str]:
     """Fill in ``Entry.description`` using Ollama. Returns errors."""
-    cached = {}
-    for name in ACTIVITY_SOURCES:
-        if found := store.load_cache(name):
-            cached.update((i.key, i) for i in found[1])
+    cached = cached_items(store)
     prompts = [
         (e.ref or e.title, ai.item_prompt(e.ref, e.title, e.rating, e.actions, e.notes,
-                                          item_context(store, e, cached), e.comments))
+                                          item_context(store, e, cached), e.comments, e.kernel))
         for e in entries
     ]
     descriptions, errors = await ai.write_descriptions(config.ollama, prompts, progress)
@@ -333,5 +382,14 @@ async def generate(config: Config, store: Store, period: Period, use_ai: bool = 
     activities, journal, errors = await collect(config, store, period)
     entries = build_entries(activities, journal, attention_keys(store))
     if use_ai:
+        # My kernel-source commits help the AI say what the work was; the plain draft leaves them out.
+        if config.kernel.enabled:
+            try:
+                commits = await kernel.history(config.kernel, period.start, period.end)
+            except Exception as exc:  # git missing, repo gone, ...
+                errors.append(f"kernel-source history: {exc}")
+            else:
+                entries = attach_kernel(entries, commits, store, cached_items(store))
         errors += await describe_with_ai(config, store, entries, progress)
+        entries = [e for e in entries if not e.ai_only or e.description]
     return render(entries, period, config.report.header, config.report.name, config.report.width), errors
