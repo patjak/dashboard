@@ -155,7 +155,7 @@ dashboard backport --cve CVE-2026-74419                 # asks which needed bran
 dashboard backport -b SL-16.0 --refs "CVE-… bsc#…" 960c4a8069bf [more hashes]
 ```
 
-- Work goes to the local branch `<branch>-cves` in its own git worktree
+- Work goes to the local branch `<branch>-for-next` in its own git worktree
   (`worktree_dir`). It is created from `origin/<branch>`, or rebased onto it
   when it fell behind. Your own checkout is never touched. The run refuses
   to start if the worktree has uncommitted changes.

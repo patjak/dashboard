@@ -619,7 +619,7 @@ class BackportDialog(ModalScreen[dict | None]):
     DEFAULT_CSS = DIALOG_CSS
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, plan: backport.CvePlan | None = None, suffix: str = "-cves"):
+    def __init__(self, plan: backport.CvePlan | None = None, suffix: str = "-for-next"):
         super().__init__()
         self.plan = plan
         self.suffix = suffix

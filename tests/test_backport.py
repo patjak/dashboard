@@ -41,7 +41,7 @@ def test_helpers():
     a = "diff --git a/x b/x\nindex 111..222 100644\n@@ -10,3 +10,4 @@ int f()\n+x\n"
     b = "diff --git a/x b/x\nindex 333..444 100644\n@@ -99,3 +99,4 @@ int f()\n+x\n"
     assert backport.strip_diff(a) == backport.strip_diff(b)
-    assert backport.safe_name("fixes/linux-6.4-cves") == "fixes_linux-6.4-cves"
+    assert backport.safe_name("fixes/linux-6.4-for-next") == "fixes_linux-6.4-for-next"
 
 
 def test_mainline_tag_ignores_stable_tags(world):
@@ -234,8 +234,8 @@ def test_backport_flow(world):
     assert porter.scratch.parent.name == "scratch-me"  # {user} filled in
 
     wt = porter.worktree
-    assert wt.name == "SL-16.0-cves" and git(wt, "status", "--porcelain") == ""
-    assert git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "SL-16.0-cves"
+    assert wt.name == "SL-16.0-for-next" and git(wt, "status", "--porcelain") == ""
+    assert git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "SL-16.0-for-next"
     assert git(wt, "log", "-1", "--format=%s") == "foo: fix line 10 (from scripts/log)."
     patch = (wt / "patches.suse" / "foo-fix-line-10.patch").read_text()
     assert f"Git-commit: {world['a']}\nPatch-mainline: v7.1-rc1\nReferences: CVE-2026-1 bsc#42\n" in patch
@@ -245,8 +245,8 @@ def test_backport_flow(world):
     assert git(world["clone"], "status", "--porcelain") == ""
     assert git(world["origin"], "show-ref") == origin_heads
     summary = asyncio.run(porter.summary())
-    assert summary[0] == "SL-16.0-cves is 1 commits ahead of origin/SL-16.0. Nothing was pushed."
-    assert "push origin SL-16.0-cves:users/me/SL-16.0/for-next" in summary[-1]
+    assert summary[0] == "SL-16.0-for-next is 1 commits ahead of origin/SL-16.0. Nothing was pushed."
+    assert "push origin SL-16.0-for-next:users/me/SL-16.0/for-next" in summary[-1]
 
     # Running again: A is already there; B gets blacklisted with a reason.
     _, _, outcomes = run_backport(world, [world["a"], world["b"]], ["b", "3"])
@@ -291,9 +291,9 @@ def test_dirty_worktree_can_be_viewed_and_reset(world):
 def test_reset_is_never_offered_outside_the_dashboards_worktrees(world, tmp_path):
     # The branch is checked out in a checkout of the user's own (not under worktree_dir).
     clone = world["clone"]
-    git(clone, "branch", "SL-16.0-cves", "origin/SL-16.0")
+    git(clone, "branch", "SL-16.0-for-next", "origin/SL-16.0")
     own = tmp_path / "my-checkout"
-    git(clone, "worktree", "add", "-q", str(own), "SL-16.0-cves")
+    git(clone, "worktree", "add", "-q", str(own), "SL-16.0-for-next")
     (own / "notes.txt").write_text("mine\n")
     ui = FakeUi(["r", "y"])
     porter = backport.Backporter(world["cfg"], "SL-16.0", ui, fetch=False)
@@ -914,12 +914,12 @@ def test_scratch_is_cleaned_after_a_run(world):
     assert not any(n.startswith("linux-") and not n.endswith(".orig") for n in left)
     assert "before" not in left and "assistant" not in left
     # everything, for `dashboard clean`; a branch being worked on is skipped
-    lock = locks.try_lock(Path(world["cfg"].worktree_dir) / "SL-16.0-cves.lock")
+    lock = locks.try_lock(Path(world["cfg"].worktree_dir) / "SL-16.0-for-next.lock")
     removed, skipped = backport.clean_all_scratch(world["cfg"])
-    assert (removed, skipped) == ([], ["SL-16.0-cves"])
+    assert (removed, skipped) == ([], ["SL-16.0-for-next"])
     locks.release(lock)
     removed, skipped = backport.clean_all_scratch(world["cfg"])
-    assert removed == ["SL-16.0-cves"] and not porter.scratch.exists()
+    assert removed == ["SL-16.0-for-next"] and not porter.scratch.exists()
 
 
 

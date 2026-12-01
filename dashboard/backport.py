@@ -1,6 +1,6 @@
 """Backport upstream commits into a kernel-source branch, like ``b2tf suse-fixes``.
 
-Everything is local: commits go to ``<branch><suffix>`` (e.g. SL-16.0-cves)
+Everything is local: commits go to ``<branch><suffix>`` (e.g. SL-16.0-for-next)
 in a dedicated git worktree, so the main checkout is never touched, and
 nothing is ever pushed. Per commit:
 

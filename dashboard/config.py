@@ -66,7 +66,7 @@ refresh_hours = 6        # rerun check-kernel-fix for a CVE after this long
 watch_refresh_hours = 24 # the same for CVEs that were mine once (handed back or reassigned)
 # Backporting (b in the CVEs tab, B anywhere, or `dashboard backport`). Never pushes.
 # linux_git = ""        # upstream Linux clone; defaults to $LINUX_GIT
-branch_suffix = "-cves"  # commits go to the local branch <branch><suffix>
+branch_suffix = "-for-next"  # commits go to the local branch <branch><suffix> (like origin's for-next)
 # worktree_dir = "~/.local/share/dashboard/worktrees"   # one git worktree per branch
 scratch_dir = "/dev/shm/{user}"   # expanded kernel trees for apply checks; {user} = user above
 rapid = true             # sequence-patch --rapid (rapidquilt); --fast with patch(1) otherwise
@@ -151,7 +151,7 @@ class KernelConfig:
     watch_refresh_hours: float = 24  # CVEs that are no longer mine are still watched, less often
     # Backporting
     linux_git: str = ""  # upstream Linux clone; default $LINUX_GIT
-    branch_suffix: str = "-cves"  # local work branch: <branch><suffix>
+    branch_suffix: str = "-for-next"  # local work branch: <branch><suffix>
     worktree_dir: str = str(DATA_DIR / "worktrees")
     scratch_dir: str = "/dev/shm/{user}"  # expanded trees for apply checks; {user}: the user above
     rapid: bool = True  # sequence-patch --rapid when rapidquilt is installed
