@@ -417,3 +417,34 @@ def test_mark_as_handled(monkeypatch, tmp_path):
     row = store.cve("CVE-2026-1")
     assert row["mine"] == 0 and row["handled_at"]
     assert "handed back" in notes[-1]
+
+
+def test_overview_shows_deadlines(monkeypatch, tmp_path):
+    import asyncio
+    from datetime import date, timedelta
+
+    from dashboard.app import Dashboard
+    from dashboard.config import load_config
+    from dashboard.models import Item
+    from dashboard.store import Store
+
+    soon = (date.today() + timedelta(days=2)).isoformat()
+    later = (date.today() + timedelta(days=30)).isoformat()
+    store = Store(":memory:")
+    store.save_cache("bugzilla", [
+        Item("bugzilla", "5", "No deadline", attention=True, extra={"needinfo": True, "deadline": ""}),
+        Item("bugzilla", "6", "Due soon", attention=True, extra={"needinfo": True, "deadline": soon}),
+    ])
+    store.set_cve_assignment({"CVE-2026-1001": {"bug": "7", "title": "VUL-0: CVE-2026-1001: x", "deadline": later}})
+    store.set_cve_branches("CVE-2026-1001", [{"branch": "SL-16.0", "state": "needed"}])
+    app = Dashboard(load_config(tmp_path / "config.toml"), store)
+    monkeypatch.setattr(app, "action_refresh", lambda: None)
+
+    async def run():
+        async with app.run_test(size=(180, 40)) as pilot:
+            await pilot.pause()
+            table = app.table("overview")
+            return [(str(table.get_row_at(i)[2]), str(table.get_row_at(i)[4])) for i in range(table.row_count)]
+
+    rows = asyncio.run(run())
+    assert rows == [("6", f"{soon} in 2d"), ("CVE-2026-1001", f"{later} in 30d"), ("5", "")]

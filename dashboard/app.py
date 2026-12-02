@@ -173,10 +173,10 @@ class Dashboard(App):
         for table in self.query(DataTable):
             table.cursor_type = "row"
             table.zebra_stripes = True
-        self.table("overview").add_columns(" ", "Source", "ID", "Status", "Title", "Updated")
+        self.table("overview").add_columns(" ", "Source", "ID", "Status", "Deadline", "Title", "Updated")
         for name in SOURCES:
             self.table(name).add_columns(" ", "ID", "Pri", "Status", "Title", "Updated")
-        self.table("cves").add_columns(" ", "CVE", "Bug", "CVSS", "Branches", "Title")
+        self.table("cves").add_columns(" ", "CVE", "Bug", "CVSS", "Deadline", "Branches", "Title")
         self.table("topics").add_columns(" ", "#", "Status", "Title", "Updated")
         self.table("journal").add_columns("When", "Rating", "Item", "Text")
 
@@ -346,7 +346,8 @@ class Dashboard(App):
                 continue
             # Older caches predate extra["cves"]; the summary has them too.
             for cve in item.extra.get("cves") or kernel.CVE_RE.findall(item.title):
-                cves.setdefault(cve, {"bug": item.id, "title": item.title})
+                cves.setdefault(cve, {"bug": item.id, "title": item.title,
+                                      "deadline": item.extra.get("deadline", "")})
         return cves
 
     def cves_due(self) -> bool:
@@ -551,9 +552,11 @@ class Dashboard(App):
                 title.append(f"[{owner}] ", style="dim italic")
             title.append(truncate(item.title.split(": ", 2)[-1], 60),
                          style="bold" if item.attention else "dim" if owner else "")
+            deadline = item.extra["deadline"]
             rows.append((self.markers(item.key, item.attention, annotations),
                          Text(item.id, style="dim" if owner and not item.attention else ""),
-                         item.extra["bug"], item.priority, branches, title))
+                         item.extra["bug"], item.priority,
+                         Text(deadline["text"], style=kernel.DEADLINE_STYLES[deadline["state"]]), branches, title))
         self.fill(self.table("cves"), rows, list(self.cve_items))
         tab = self.query_one(TabbedContent).get_tab("cves")
         attention = sum(i.attention for i in items)
@@ -588,34 +591,43 @@ class Dashboard(App):
 
     def populate_overview(self, annotations, topics: list[Topic]) -> None:
         """Everything that needs me now: pinned things, things needing attention, active topics."""
-        entries = []
+        entries = []  # (rank, days until the deadline, key, row)
+        no_deadline = {"text": "", "state": "none", "days": None}
+
+        def cell(deadline: dict) -> Text:
+            return Text(deadline["text"], style=kernel.DEADLINE_STYLES[deadline["state"]])
+
         for name, (label, _) in SOURCES.items():
             for item in self.items[name].values():
                 pinned = annotations.get(item.key, (False, ""))[0]
                 if pinned or item.attention:
                     rank = 0 if item.attention else 1
-                    entries.append((rank, item.key, (
+                    deadline = kernel.deadline_info(item.extra.get("deadline", ""), False)
+                    entries.append((rank, deadline["days"], item.key, (
                         self.markers(item.key, item.attention, annotations),
                         label, item.id, Text(item.status, style="red" if item.attention else ""),
-                        truncate(item.title), short_time(item.updated),
+                        cell(deadline), truncate(item.title), short_time(item.updated),
                     )))
         for item in self.cve_items.values():
             pinned = annotations.get(item.key, (False, ""))[0]
             if pinned or item.attention:
-                entries.append((0 if item.attention else 1, item.key, (
+                deadline = item.extra["deadline"]
+                entries.append((0 if item.attention else 1, deadline["days"], item.key, (
                     self.markers(item.key, item.attention, annotations),
                     "CVE", item.id, Text(item.status, style=kernel.STATE_STYLES.get(item.status, "")),
-                    truncate(item.title), short_time(item.updated),
+                    cell(deadline), truncate(item.title), short_time(item.updated),
                 )))
         for topic in topics:
             pinned = annotations.get(topic.key, (False, ""))[0]
             if topic.status == "active" or (pinned and topic.status != "done"):
-                entries.append((1, topic.key, (
+                entries.append((1, None, topic.key, (
                     self.markers(topic.key, annotations=annotations),
                     "Topic", str(topic.id), Text(topic.status, style="bold green"),
-                    truncate(topic.title), short_time(topic.updated),
+                    cell(no_deadline), truncate(topic.title), short_time(topic.updated),
                 )))
-        entries.sort(key=lambda e: e[0])
+        # Needs attention first, then pinned/active; soonest deadline first within each.
+        entries.sort(key=lambda e: (e[0], e[1] is None, e[1] or 0))
+        entries = [(rank, key, row) for rank, _, key, row in entries]
         self.fill(self.table("overview"), [e[2] for e in entries], [e[1] for e in entries])
         self.query_one(TabbedContent).get_tab("overview").label = f"Overview ({len(entries)})"
 

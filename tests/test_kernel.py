@@ -288,3 +288,30 @@ def test_history_of_my_commits(tmp_path):
         "i2c: Use polling (jsc#PED-7).": (["jsc#PED-7"], {"SL-16.1": "for-next"}),
         "blacklist.conf: not applicable": ([], {"SL-16.1": "for-next"}),
     }
+
+
+def test_cve_deadlines(tmp_path):
+    from datetime import date
+
+    today = date(2026, 12, 1)
+    assert kernel.deadline_info("", False, today)["state"] == "none"
+    assert kernel.deadline_info("2026-12-01", False, today) == {"text": "2026-12-01 today", "state": "soon", "days": 0}
+    assert kernel.deadline_info("2026-12-20", False, today)["text"] == "2026-12-20 in 19d"
+    assert kernel.deadline_info("2026-12-20", False, today)["state"] == "ok"
+    assert kernel.deadline_info("2026-11-28", False, today) == {"text": "2026-11-28 3d late", "state": "late",
+                                                                "days": -3}
+    assert kernel.deadline_info("2026-11-28", True, today)["state"] == "done"  # met: no alarm
+
+    store = Store(tmp_path / "db")
+    store.set_cve_assignment({"CVE-2026-1001": {"bug": "1", "title": "a", "deadline": "2027-01-01"},
+                              "CVE-2026-1002": {"bug": "2", "title": "b", "deadline": "2026-11-28"},
+                              "CVE-2026-1003": {"bug": "3", "title": "c", "deadline": ""}})
+    store.set_cve_branches("CVE-2026-1001", [{"branch": "SL-16.0", "state": "needed"}])
+    store.set_cve_branches("CVE-2026-1002", [{"branch": "SL-16.0", "state": "pushed"}])
+    items = kernel.cve_items(store, "https://bz", today)
+    assert [i.id for i in items] == ["CVE-2026-1002", "CVE-2026-1001", "CVE-2026-1003"]  # soonest first
+    late = items[0]
+    assert late.extra["deadline"]["state"] == "done" and "Deadline: 2026-11-28 (every branch" in late.detail
+    assert items[1].extra["deadline"]["state"] == "ok" and items[1].attention
+    store.set_cve_branches("CVE-2026-1002", [{"branch": "SL-16.0", "state": "needed"}])
+    assert kernel.cve_items(store, "https://bz", today)[0].extra["deadline"]["state"] == "late"

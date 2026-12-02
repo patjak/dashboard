@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS cves (
     checked_at TEXT NOT NULL DEFAULT '',
     mine       INTEGER NOT NULL DEFAULT 1, -- its bug is assigned to me now
     released_at TEXT NOT NULL DEFAULT '',  -- when it stopped being mine
-    handled_at TEXT NOT NULL DEFAULT ''    -- when I handed it back ("Mark as handled")
+    handled_at TEXT NOT NULL DEFAULT '',   -- when I handed it back ("Mark as handled")
+    deadline   TEXT NOT NULL DEFAULT ''    -- the bug's deadline (YYYY-MM-DD), from Bugzilla
 );
 -- ... and the state per branch. pushed_at/merged_at come from git when known.
 CREATE TABLE IF NOT EXISTS cve_branches (
@@ -99,7 +100,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         self._add_columns("cves", {"mine": "INTEGER NOT NULL DEFAULT 1", "released_at": "TEXT NOT NULL DEFAULT ''",
-                                   "handled_at": "TEXT NOT NULL DEFAULT ''"})
+                                   "handled_at": "TEXT NOT NULL DEFAULT ''", "deadline": "TEXT NOT NULL DEFAULT ''"})
 
     def _add_columns(self, table: str, columns: dict[str, str]) -> None:
         """Columns newer versions added to an existing database."""
@@ -279,7 +280,7 @@ class Store:
     def save_cve(self, cve: str, **fields) -> None:
         allowed = {k: v for k, v in fields.items()
                    if k in ("bug", "title", "cvss", "summary", "output", "checked_at", "mine", "released_at",
-                            "handled_at")}
+                            "handled_at", "deadline")}
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO cves (cve) VALUES (?)", (cve,))
             if allowed:
@@ -295,8 +296,9 @@ class Store:
         with self.db:
             for cve, info in mine.items():
                 self.db.execute("INSERT OR IGNORE INTO cves (cve) VALUES (?)", (cve,))
-                self.db.execute("UPDATE cves SET mine = 1, released_at = '', bug = ?, title = ? WHERE cve = ?",
-                                (info.get("bug", ""), info.get("title", ""), cve))
+                self.db.execute("UPDATE cves SET mine = 1, released_at = '', bug = ?, title = ?, deadline = ? "
+                                "WHERE cve = ?", (info.get("bug", ""), info.get("title", ""),
+                                                  info.get("deadline", ""), cve))
             for row in self.db.execute("SELECT cve FROM cves WHERE mine = 1").fetchall():
                 if row["cve"] not in mine:
                     self.db.execute("UPDATE cves SET mine = 0, released_at = ? WHERE cve = ?", (stamp, row["cve"]))

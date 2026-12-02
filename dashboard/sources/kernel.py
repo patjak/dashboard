@@ -22,7 +22,7 @@ import asyncio
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from dashboard import askpass, logs
 from dashboard.config import KernelConfig
@@ -466,12 +466,36 @@ async def hand_back(cfg: KernelConfig, bug: str) -> None:
         raise SourceError(f"modify-bugs failed for bug {bug}: {error_text(err or out) or f'exit code {code}'}")
 
 
-def cve_items(store, bug_url: str) -> list[Item]:
-    """Items for the CVEs tab: every CVE that was ever mine, mine now first."""
+DEADLINE_STYLES = {"none": "dim", "done": "dim", "ok": "", "soon": "yellow", "late": "bold red"}
+SOON_DAYS = 7
+
+
+def deadline_info(deadline: str, done: bool, today: date | None = None) -> dict:
+    """How a CVE stands against its bug's deadline: {"text", "state", "days"} (days: until it, < 0 late).
+
+    state: none (no deadline), done (every branch pushed or merged), late, soon (within a week), ok.
+    """
+    try:
+        due = date.fromisoformat(deadline[:10])
+    except ValueError:
+        return {"text": "", "state": "none", "days": None}
+    days = (due - (today or date.today())).days
+    when = "today" if days == 0 else f"in {days}d" if days > 0 else f"{-days}d late"
+    state = "done" if done else "late" if days < 0 else "soon" if days <= SOON_DAYS else "ok"
+    return {"text": f"{due:%Y-%m-%d} {when}" if not done else f"{due:%Y-%m-%d}", "state": state, "days": days}
+
+
+def cve_items(store, bug_url: str, today: date | None = None) -> list[Item]:
+    """Items for the CVEs tab: every CVE that was ever mine; mine first, soonest deadline first."""
+    def order(row: dict) -> tuple:
+        return (not row.get("mine", 1), row.get("deadline") or "9999", row["cve"])
+
     items = []
-    for row in sorted(store.cves(), key=lambda r: not r.get("mine", 1)):
+    for row in sorted(store.cves(), key=order):
         branches = store.cve_branches(row["cve"])
         owner = ownership(row)
+        done = bool(branches) and not not_handled(branches)
+        deadline = deadline_info(row.get("deadline", ""), done, today)
         lines = []
         for b in branches:
             dates = []
@@ -484,6 +508,9 @@ def cve_items(store, bug_url: str) -> list[Item]:
             lines.append(f"\ncheck-kernel-fix, run {_day(row['checked_at'])}: {row['summary'] or '?'}")
             lines.append(row["output"].rstrip())
         states = [b["state"] for b in branches]
+        if deadline["state"] != "none":
+            met = " (every branch is pushed or merged)" if done else ""
+            lines.insert(0, f"Deadline: {deadline['text']}{met}\n")
         if owner == "handed back":
             lines.insert(0, f"Handed back to the security team {_day(row['handled_at'])}; watched in case a "
                             "branch needs the fix again.\n")
@@ -502,8 +529,8 @@ def cve_items(store, bug_url: str) -> list[Item]:
             detail="\n".join(lines),
             # Mine: anything unfinished. Handed back: only if a branch needs the fix again.
             # Reassigned to someone else: theirs to finish, so no flag.
-            attention=unfinished and owner != "reassigned",
+            attention=(unfinished or deadline["state"] == "late" and not owner) and owner != "reassigned",
             extra={"bug": row["bug"], "branches": [(b["branch"], b["state"]) for b in branches],
-                   "owner": owner, "not_handled": not_handled(branches)},
+                   "owner": owner, "not_handled": not_handled(branches), "deadline": deadline},
         ))
     return items

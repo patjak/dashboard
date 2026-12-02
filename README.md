@@ -121,6 +121,18 @@ branches are never touched. `check-kernel-fix` takes 10–20 s per CVE, so its
 result is cached for `refresh_hours`. The check runs after a Bugzilla refresh
 at most hourly. `c` checks now and re-runs the script.
 
+**Deadline:** the CVE bug's Bugzilla deadline is shown in its own column,
+e.g. `2026-12-01 in 3d`, and your CVEs are sorted by it, soonest first.
+
+- **Red:** it's past and not every branch is pushed or merged yet. This also
+  sets the attention mark `!`.
+- **Yellow:** due within a week.
+- **Dimmed:** every branch is pushed or merged, so the deadline is met.
+
+The Overview tab has the same Deadline column, for CVEs and for Bugzilla bugs
+with a deadline. Within "needs attention" and "pinned/active", the soonest
+deadline comes first.
+
 **CVEs stay on the list** once their bug has been assigned to you, mine
 first:
 
