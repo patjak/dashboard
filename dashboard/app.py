@@ -912,7 +912,10 @@ def run_report(config: Config, store: Store, args: argparse.Namespace) -> int:
     def progress(done: int, total: int) -> None:
         print(f"{config.ollama.model}: item {done + 1}/{total}", file=sys.stderr)
 
-    text, errors = asyncio.run(report.generate(config, store, period, args.ai, progress))
+    def kernel_info(text: str) -> None:  # what the AI gets, on stderr so stdout stays the report
+        print(text + "\n", file=sys.stderr)
+
+    text, errors = asyncio.run(report.generate(config, store, period, args.ai, progress, kernel_info))
     for error in errors:
         print(f"warning: {error}", file=sys.stderr)
     if not args.save:

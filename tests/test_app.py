@@ -400,7 +400,7 @@ def test_mark_as_handled(monkeypatch, tmp_path):
             await pilot.press("h")  # SL-16.1 still needed: refused
             await app.workers.wait_for_complete()
             await pilot.pause()
-            assert handed == [] and "SL-16.1 needed" in notes[-1]
+            assert handed == [] and any("SL-16.1 needed" in n for n in notes)  # (other toasts may come too)
             states["SL-16.1"] = "pushed"
             await pilot.press("h")
             for _ in range(100):
@@ -416,7 +416,7 @@ def test_mark_as_handled(monkeypatch, tmp_path):
     assert handed == ["11"]
     row = store.cve("CVE-2026-1")
     assert row["mine"] == 0 and row["handled_at"]
-    assert "handed back" in notes[-1]
+    assert any("handed back" in n for n in notes)
 
 
 def test_overview_shows_deadlines(monkeypatch, tmp_path):
@@ -448,3 +448,49 @@ def test_overview_shows_deadlines(monkeypatch, tmp_path):
 
     rows = asyncio.run(run())
     assert rows == [("6", f"{soon} in 2d"), ("CVE-2026-1001", f"{later} in 30d"), ("5", "")]
+
+
+def test_report_screen_shows_kernel_info(monkeypatch, tmp_path):
+    import asyncio
+    from datetime import date
+
+    from textual.app import App
+    from textual.widgets import TextArea
+
+    from dashboard import report, screens
+    from dashboard.config import load_config
+    from dashboard.store import Store
+
+    async def generate(config, store, period, use_ai=False, progress=None, kernel_info=None):
+        if use_ai and kernel_info:
+            kernel_info("kernel-source commits passed to the AI\n[PED-7] Feature\n  - i2c: x [SL-16.1 (merged)]")
+        return ("AI draft" if use_ai else "plain draft"), []
+
+    monkeypatch.setattr(report, "generate", generate)
+    cfg = load_config(tmp_path / "config.toml")
+    cfg.report.dir = str(tmp_path / "reports")
+    cfg.ollama.model = "m"
+    period = report.parse_period("2026-W48", date(2026, 11, 30))
+    app = App()
+
+    async def run():
+        async with app.run_test(size=(160, 40)) as pilot:
+            screen = screens.ReportScreen(cfg, Store(":memory:"), period)
+            app.push_screen(screen)
+            await pilot.pause()
+            pane = screen.query_one("#kernel-pane")
+            assert not pane.has_class("shown")  # plain draft: nothing passed to an AI
+            await pilot.press("ctrl+g")
+            await pilot.pause()
+            await pilot.press("y")  # rewrite with AI? yes
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert pane.has_class("shown") and pane.display
+            assert "- i2c: x [SL-16.1 (merged)]" in screen.query_one("#kernel-info", TextArea).text
+            assert screen.editor.text == "AI draft"  # the info isn't in the report itself
+            await pilot.press("ctrl+k")
+            assert not pane.has_class("shown")
+            await pilot.press("ctrl+k")
+            assert pane.has_class("shown")
+
+    asyncio.run(run())

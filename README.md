@@ -94,6 +94,10 @@ It also gets your **kernel-source history** for the period:
   backports and maintenance" item.
 - **Not in the plain draft:** the history is only for the AI. An item it
   added is left out if the AI writes nothing for it.
+- **You see what's passed:** with `ctrl+g`, a read-only pane next to the
+  draft lists, per item, the commits and branches given to the AI. It's
+  filled before the AI starts writing, and `ctrl+k` shows or hides it.
+  `dashboard report --ai` prints the same list to stderr.
 
 ```toml
 [ollama]

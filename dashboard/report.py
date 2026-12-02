@@ -320,6 +320,25 @@ def attach_kernel(entries: list[Entry], commits: list[kernel.KernelCommit], stor
     return sorted(entries, key=lambda e: SECTION_ORDER.index(e.rating))  # stable: new ones last in a section
 
 
+def kernel_summary(entries: list[Entry], period: Period, note: str = "") -> str:
+    """What the AI gets from kernel-source, per item, for the user to see."""
+    head = f"kernel-source commits passed to the AI, {period.label}"
+    lines = [head, "=" * len(head), ""]
+    if note:
+        return "\n".join(lines + [note])
+    shown = [e for e in entries if e.kernel]
+    if not shown:
+        return "\n".join(lines + ["No commits of yours on origin in this period."])
+    for e in shown:
+        heading = f"[{e.ref}] {e.title}" if e.ref else e.title
+        lines.append(heading + ("  (added for the AI; left out if it writes nothing)" if e.ai_only else ""))
+        lines += [f"  - {k}" for k in e.kernel]
+        lines.append("")
+    total = sum(len(e.kernel) for e in shown)
+    lines.append(f"{total} commit{'s' if total != 1 else ''} under {len(shown)} item{'s' if len(shown) != 1 else ''}.")
+    return "\n".join(lines)
+
+
 def cached_items(store: Store) -> dict[str, Item]:
     found: dict[str, Item] = {}
     for name in ACTIVITY_SOURCES:
@@ -373,23 +392,31 @@ async def describe_with_ai(config: Config, store: Store, entries: list[Entry],
 
 
 async def generate(config: Config, store: Store, period: Period, use_ai: bool = False,
-                   progress: Callable[[int, int], None] | None = None) -> tuple[str, list[str]]:
+                   progress: Callable[[int, int], None] | None = None,
+                   kernel_info: Callable[[str], None] | None = None) -> tuple[str, list[str]]:
     """Build the report text for ``period``. Returns (text, errors).
 
     With ``use_ai``, an Ollama model writes each item's description; items it
-    fails on keep the plain activity lines.
+    fails on keep the plain activity lines. ``kernel_info`` gets the kernel-source
+    commits passed to the AI (as text), before the AI starts.
     """
     activities, journal, errors = await collect(config, store, period)
     entries = build_entries(activities, journal, attention_keys(store))
     if use_ai:
         # My kernel-source commits help the AI say what the work was; the plain draft leaves them out.
+        note = ""
         if config.kernel.enabled:
             try:
                 commits = await kernel.history(config.kernel, period.start, period.end)
             except Exception as exc:  # git missing, repo gone, ...
                 errors.append(f"kernel-source history: {exc}")
+                note = f"Couldn't read the history, so nothing is passed: {exc}"
             else:
                 entries = attach_kernel(entries, commits, store, cached_items(store))
+        else:
+            note = "kernel-source isn't set up ([kernel] repo and user), so nothing is passed."
+        if kernel_info:
+            kernel_info(kernel_summary(entries, period, note))
         errors += await describe_with_ai(config, store, entries, progress)
         entries = [e for e in entries if not e.ai_only or e.description]
     return render(entries, period, config.report.header, config.report.name, config.report.width), errors

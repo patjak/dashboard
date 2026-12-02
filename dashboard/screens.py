@@ -256,11 +256,27 @@ class ReportScreen(Screen):
     ReportScreen TextArea {
         height: 1fr;
     }
+    ReportScreen #report {
+        width: 1fr;
+    }
+    ReportScreen #kernel-pane {
+        width: 1fr;
+        display: none;
+        border-left: solid $accent;
+    }
+    ReportScreen #kernel-pane.shown {
+        display: block;
+    }
+    ReportScreen #kernel-pane Label {
+        padding: 0 1;
+        color: $text-muted;
+    }
     """
     BINDINGS = [
         Binding("ctrl+s", "save", "Save .txt", priority=True),
         Binding("ctrl+r", "regenerate", "Regenerate", priority=True),
         Binding("ctrl+g", "regenerate(True)", "AI write", priority=True),
+        Binding("ctrl+k", "toggle_kernel", "Kernel info", priority=True),
         Binding("escape", "close", "Close", priority=True),
     ]
 
@@ -275,8 +291,23 @@ class ReportScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield Label(f"Report for {self.period.label}  →  {self.path}", id="heading")
-        yield TextArea(id="report", soft_wrap=False, show_line_numbers=False)
+        with Horizontal():
+            yield TextArea(id="report", soft_wrap=False, show_line_numbers=False)
+            with Vertical(id="kernel-pane"):
+                yield Label("What the AI gets from kernel-source (read-only; ctrl+k hides it)")
+                yield TextArea(id="kernel-info", read_only=True, soft_wrap=True, show_line_numbers=False)
         yield Footer()
+
+    def show_kernel_info(self, text: str) -> None:
+        self.query_one("#kernel-info", TextArea).text = text
+        self.query_one("#kernel-pane").add_class("shown")
+
+    def action_toggle_kernel(self) -> None:
+        pane = self.query_one("#kernel-pane")
+        if not self.query_one("#kernel-info", TextArea).text:
+            self.notify("Nothing yet: ctrl+g (AI write) collects what kernel-source passes to the AI.")
+            return
+        pane.toggle_class("shown")
 
     @property
     def editor(self) -> TextArea:
@@ -303,7 +334,8 @@ class ReportScreen(Screen):
             self.editor.text = f"{model} is writing item {done + 1} of {total}…"
 
         try:
-            text, errors = await report.generate(self.config, self.store, self.period, use_ai, progress)
+            text, errors = await report.generate(self.config, self.store, self.period, use_ai, progress,
+                                                 self.show_kernel_info)
         except Exception as exc:  # keep the draft and the app; say what went wrong
             logs.log.exception("building the report failed")
             self.editor.text = before

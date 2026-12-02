@@ -328,10 +328,13 @@ def test_kernel_history_only_for_the_ai(monkeypatch, tmp_path):
     monkeypatch.setattr(report.kernel, "history", history)
     monkeypatch.setattr(ai, "write_descriptions", write_descriptions)
 
-    plain, _ = asyncio.run(report.generate(cfg, store, period))
+    shown = []
+    plain, _ = asyncio.run(report.generate(cfg, store, period, kernel_info=shown.append))
+    assert shown == []  # no AI: nothing is passed, nothing shown
     assert "i2c" not in plain and "Bug 11" not in plain and "Kernel backports" not in plain
 
-    text, errors = asyncio.run(report.generate(cfg, store, period, use_ai=True))
+    text, errors = asyncio.run(report.generate(cfg, store, period, use_ai=True, kernel_info=shown.append))
+    assert len(shown) == 1 and "- i2c: Use polling (jsc#PED-7). [SL-16.1 (merged)]" in shown[0]
     assert errors == []
     assert "My kernel-source commits this period" in prompts["PED-7"]
     assert "- i2c: Use polling (jsc#PED-7). [SL-16.1 (merged)]" in prompts["PED-7"]
@@ -340,3 +343,19 @@ def test_kernel_history_only_for_the_ai(monkeypatch, tmp_path):
     assert "described PED-7" in text and "described Bug 11" in text
     assert "[Bug 11] VUL-0: CVE-2026-1" in text  # a new entry, titled from the tracked CVE
     assert "Kernel backports" not in text  # AI-only entry without a description: left out
+
+
+def test_kernel_summary_shows_what_the_ai_gets():
+    from datetime import date
+
+    period = report.parse_period("2026-W48", date(2026, 11, 30))
+    entries = [report.Entry("jira:PED-7", "PED-7", "Feature", kernel=["i2c: x (jsc#PED-7). [SL-16.1 (merged)]"]),
+               report.Entry("bugzilla:5", "Bug 5", "No commits"),
+               report.Entry(report.KERNEL_OTHER, "", "Kernel backports and maintenance (kernel-source)",
+                            kernel=["blacklist.conf: y [SL-16.1 (for-next)]"], ai_only=True)]
+    text = report.kernel_summary(entries, period)
+    assert "[PED-7] Feature\n  - i2c: x (jsc#PED-7). [SL-16.1 (merged)]" in text
+    assert "Kernel backports and maintenance (kernel-source)  (added for the AI" in text
+    assert "Bug 5" not in text and text.endswith("2 commits under 2 items.")
+    assert "No commits of yours" in report.kernel_summary(entries[1:2], period)
+    assert report.kernel_summary(entries, period, "kernel-source isn't set up").endswith("isn't set up")
