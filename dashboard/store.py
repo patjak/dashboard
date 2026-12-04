@@ -278,6 +278,22 @@ class Store:
             )
         return bool(cur.rowcount)
 
+    def hidden_gitfixes(self) -> set[tuple[str, str]]:
+        """(first 12 digits of the commit, branch) of fixes hidden on the Git-fixes tab."""
+        rows = self.db.execute("SELECT hash, release FROM gitfixes WHERE status = 'HIDDEN'")
+        return {(r["hash"][:12], r["release"]) for r in rows}
+
+    def hide_gitfix(self, commit: str, branches: list[str], subject: str, hide: bool = True) -> None:
+        with self.db:
+            for branch in branches:
+                if hide:
+                    self.db.execute("INSERT INTO gitfixes (hash, release, subject, date, status) "
+                                    "VALUES (?, ?, ?, ?, 'HIDDEN') ON CONFLICT DO UPDATE SET status = 'HIDDEN'",
+                                    (commit, branch, subject, now()))
+                else:
+                    self.db.execute("DELETE FROM gitfixes WHERE substr(hash, 1, 12) = ? AND release = ? "
+                                    "AND status = 'HIDDEN'", (commit[:12], branch))
+
     # CVE tracking
 
     def cve(self, cve: str) -> dict | None:

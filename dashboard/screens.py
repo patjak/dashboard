@@ -732,27 +732,32 @@ class BackportDialog(ModalScreen[dict | None]):
     DEFAULT_CSS = DIALOG_CSS
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, plan: backport.CvePlan | None = None, suffix: str = "-for-next"):
+    def __init__(self, plan: backport.CvePlan | None = None, suffix: str = "-for-next",
+                 fixes: dict[str, str] | None = None):
         super().__init__()
         self.plan = plan
         self.suffix = suffix
+        self.known = plan.commits if plan else fixes or {}  # branch -> commits to fill in
 
     def compose(self) -> ComposeResult:
         plan = self.plan
-        branch = next(iter(sorted(plan.commits)), "") if plan else ""
+        branch = next(iter(sorted(self.known) if plan else self.known), "")
         with Vertical(classes="dialog"):
             yield Label(f"Backport {plan.cve}" if plan else "Backport upstream commits")
             if plan and plan.commits:
                 needed = ", ".join(f"{b} ({plan.check.needed.get(b, '')} {sha[:12]})"
                                    for b, sha in sorted(plan.commits.items()))
                 yield Static(f"check-kernel-fix: {needed}", classes="setting-help")
+            elif self.known:
+                needed = ", ".join(f"{b} ({len(shas.split())})" for b, shas in self.known.items())
+                yield Static(f"git-fixes: {needed}", classes="setting-help")
             elif plan:
                 yield Static(f"check-kernel-fix names no branch: {plan.check.summary or 'no result yet'}",
                              classes="setting-help")
             yield Label(f"Target branch (work goes to <branch>{self.suffix}, never pushed)")
             yield Input(branch, id="branch", placeholder="e.g. SL-16.0")
             yield Label("Upstream commits (space separated; empty: the CVE's commit for that branch)")
-            yield Input(plan.commits.get(branch, "") if plan else "", id="commits")
+            yield Input(self.known.get(branch, ""), id="commits")
             yield Label("References")
             yield Input(plan.refs if plan else "git-fixes", id="refs")
             yield Label("Patch-mainline (only if a commit isn't in a release tag yet)")
@@ -762,12 +767,11 @@ class BackportDialog(ModalScreen[dict | None]):
                 yield Button("Start", variant="primary", id="start")
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        # Follow the branch with the CVE's commit for it.
-        if event.input.id == "branch" and self.plan:
+        # Follow the branch with the CVE's commit (or the git-fixes) for it.
+        if event.input.id == "branch" and self.known:
             commits = self.query_one("#commits", Input)
-            known = set(self.plan.commits.values())
-            if not commits.value or commits.value in known:
-                commits.value = self.plan.commits.get(event.value.strip(), "")
+            if not commits.value or commits.value in self.known.values():
+                commits.value = self.known.get(event.value.strip(), "")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "start":

@@ -5,25 +5,27 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from rich.text import Text
-from textual import work
+from textual import events, work
 from textual.worker import Worker, WorkerState
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
-from textual.widgets import DataTable, Footer, Header, Static, TabbedContent, TabPane
+from textual.content import Content
+from textual.widgets import DataTable, Footer, Header, Input, Static, TabbedContent, TabPane
 
 from dashboard import askpass, backport, doctor, legacy, locks, logs, mail, report
 from dashboard.config import CONFIG_PATH, DATA_DIR, Config, load_config
 from dashboard.models import TOPIC_STATUSES, Item, JournalEntry, Topic, report_label
 from dashboard.screens import (
     BackportDialog, BackportScreen, ConfirmScreen, JournalScreen, NoteScreen, PasswordScreen, PeriodScreen,
-    ReportScreen, SettingsScreen, TopicScreen, ViewScreen,
+    ReportScreen, ScreenUi, SettingsScreen, TopicScreen, ViewScreen,
 )
-from dashboard.sources import SourceError, bugzilla, jira, kernel, obs
+from dashboard.sources import SourceError, bugzilla, gitfixes, jira, kernel, obs
 from dashboard.store import Store
 from dashboard.widgets import JobBar
 
@@ -66,6 +68,32 @@ def truncate(text: str, width: int = TITLE_WIDTH) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
+# Actions that belong to one tab; their keys are hidden and dead elsewhere.
+TAB_ACTIONS = {"mark_handled": "cves", "check_gitfixes": "gitfixes", "select_fix": "gitfixes",
+               "hide_fix": "gitfixes", "filter_fixes": "gitfixes", "next_category": "gitfixes",
+               "view_fix": "gitfixes"}
+
+
+class FilterInput(Input):
+    """A filter above a table: Enter or Esc goes back to the table."""
+
+    BINDINGS = [Binding("escape,enter", "leave", "Back to the list")]
+
+    def action_leave(self) -> None:
+        self.app.active_table().focus()
+
+
+class FixTable(DataTable):
+    """The git-fixes list: Enter or a double click shows the commit."""
+
+    BINDINGS = [Binding("enter", "app.view_fix", "View")]
+
+    def on_click(self, event: events.Click) -> None:
+        # Not RowSelected: that also comes from a single click on the current row.
+        if event.chain == 2 and event.style.meta.get("row", -1) >= 0:
+            self.app.action_view_fix()
+
+
 class Dashboard(App):
     TITLE = "Dashboard"
     CSS = """
@@ -74,6 +102,16 @@ class Dashboard(App):
     }
     DataTable {
         height: 1fr;
+    }
+    #gitfix-categories {
+        height: auto;
+        padding: 0 1;
+    }
+    #gitfix-status {
+        display: none;
+        width: 100%;
+        padding: 0 1;
+        background: $accent;
     }
     #detail {
         height: 14;
@@ -95,8 +133,14 @@ class Dashboard(App):
         Binding("x", "delete", "Delete"),
         Binding("y", "yank", "Copy URL", show=False),
         Binding("c", "check_cves", "Check CVEs"),
+        Binding("c", "check_gitfixes", "Check git-fixes"),
         Binding("b", "backport", "Backport"),
         Binding("h", "mark_handled", "Mark handled"),
+        Binding("space", "select_fix", "Select"),
+        Binding("h", "hide_fix", "Hide/unhide"),
+        Binding("slash", "filter_fixes", "Filter"),
+        Binding("g", "next_category(1)", "Next category"),
+        Binding("G", "next_category(-1)", "Previous category", show=False),
         Binding("S", "settings", "Settings"),
         Binding("D", "doctor", "Doctor"),
         Binding("1", "tab('overview')", "Overview", show=False),
@@ -106,6 +150,7 @@ class Dashboard(App):
         Binding("5", "tab('cves')", "CVEs", show=False),
         Binding("6", "tab('topics')", "Topics", show=False),
         Binding("7", "tab('journal')", "Journal", show=False),
+        Binding("8", "tab('gitfixes')", "Git-fixes", show=False),
     ]
     MAIN_ACTIONS = {b.action.split("(")[0] for b in BINDINGS}
 
@@ -120,6 +165,14 @@ class Dashboard(App):
         self.state: dict[str, str] = {}  # per-source status text for the subtitle
         self.cve_items: dict[str, Item] = {}
         self.cves_checked: datetime | None = None
+        self.kernel_lock = asyncio.Lock()  # CVE and git-fixes checks both fetch kernel-source: one at a time
+        self.gitfix_items: dict[str, Item] = {}
+        self.gitfix_states: dict[str, dict[str, str]] = {}
+        self.gitfix_selected: set[str] = set()
+        self.gitfix_category = ""  # "": all of them
+        self.gitfix_categories: list[str] = [""]  # as shown above the list
+        self.gitfix_problems: list[str] = []
+        self.gitfixes_checked: datetime | None = None
         self.cve_problems: list[str] = []  # from the last check, shown on the CVEs tab until the next one
         self.refreshing: set[str] = set()  # sources whose refresh hasn't finished
         self.obs_password_asked = False
@@ -141,6 +194,12 @@ class Dashboard(App):
                 yield DataTable(id="table-topics")
             with TabPane("Journal", id="journal"):
                 yield DataTable(id="table-journal")
+            with TabPane("Git-fixes", id="gitfixes"):
+                yield FilterInput(id="gitfix-filter", compact=True, placeholder="/ filter (words, category, branch, :clean, :stable, "
+                                  ":hidden)  ·  space select  ·  b backport  ·  h hide  ·  g category  ·  c check now")
+                yield Static(id="gitfix-categories")
+                yield Static(id="gitfix-status", markup=False)  # shown while a check runs
+                yield FixTable(id="table-gitfixes")
         with VerticalScroll(id="detail"):
             yield Static(id="detail-text")
         yield JobBar(id="jobs")
@@ -154,11 +213,12 @@ class Dashboard(App):
         """
         if action in self.MAIN_ACTIONS and len(self.screen_stack) > 1:
             return False
-        if action == "mark_handled":  # only means something on the CVEs tab
+        if action in TAB_ACTIONS or action == "check_cves":  # some keys only mean something on one tab
             try:
-                return self.query_one(TabbedContent).active == "cves"
+                tab = self.query_one(TabbedContent).active
             except Exception:
                 return False
+            return tab != "gitfixes" if action == "check_cves" else tab == TAB_ACTIONS[action]
         return True
 
     async def on_mount(self) -> None:
@@ -179,6 +239,7 @@ class Dashboard(App):
         self.table("cves").add_columns(" ", "CVE", "Bug", "CVSS", "Deadline", "Branches", "Title")
         self.table("topics").add_columns(" ", "#", "Status", "Title", "Updated")
         self.table("journal").add_columns("When", "Rating", "Item", "Text")
+        self.table("gitfixes").add_columns(" ", "Commit", "Category", "Stable", "Applies", "Branches", "Title", "Upstream")
 
         for name in SOURCES:
             cached = self.store.load_cache(name)
@@ -188,6 +249,7 @@ class Dashboard(App):
                 self.state[name] = f"cached {short_time(fetched)}"
                 self.known.add(name)
         self.populate_all()
+        self.update_gitfix_states()
         self.action_refresh()
         self.set_interval(AUTO_REFRESH_SECONDS, self.action_refresh)
         for problem in self.config.problems:
@@ -297,6 +359,8 @@ class Dashboard(App):
             self.jobs.start("refresh", "Refreshing", ", ".join(SOURCES[n][0] for n in enabled), total=len(enabled))
         for name in enabled:
             self.refresh_source(name)
+        if self.gitfixes_due():
+            self.check_gitfixes()
         self.update_subtitle()
 
     def refresh_done(self, name: str) -> None:
@@ -383,7 +447,8 @@ class Dashboard(App):
             self.update_subtitle()
 
         try:
-            errors = await kernel.update(self.config.kernel, self.store, cves, force, progress)
+            async with self.kernel_lock:
+                errors = await kernel.update(self.config.kernel, self.store, cves, force, progress)
         except Exception as exc:  # git missing, repo gone, ...
             errors = [f"{type(exc).__name__}: {exc}"]
         finally:
@@ -425,8 +490,9 @@ class Dashboard(App):
             self.jobs.update("cves", f"{cve}: {text}", done, total)
 
         try:
-            errors = await kernel.update(self.config.kernel, self.store,
-                                         {cve: {"bug": bug, "title": row.get("title", "")}}, True, progress)
+            async with self.kernel_lock:
+                errors = await kernel.update(self.config.kernel, self.store,
+                                             {cve: {"bug": bug, "title": row.get("title", "")}}, True, progress)
         except Exception as exc:
             errors = [f"{type(exc).__name__}: {exc}"]
         finally:
@@ -475,6 +541,171 @@ class Dashboard(App):
         text.append("\n")
         return text
 
+    # Git-fixes: upstream fixes for patches I backported
+
+    def gitfixes_due(self) -> bool:
+        if gitfixes.unavailable(self.config.kernel) or self.jobs.running("gitfixes"):
+            return False
+        tried = self.gitfixes_checked  # a check that failed isn't repeated at every refresh
+        recent = tried is not None and (datetime.now() - tried).total_seconds() < CVE_RECHECK_SECONDS
+        return not recent and gitfixes.due(self.config.kernel, self.store)
+
+    def action_check_gitfixes(self) -> None:
+        if problem := gitfixes.unavailable(self.config.kernel):
+            self.notify(problem, title="Git-fixes", severity="warning")
+        elif self.jobs.running("gitfixes"):
+            self.notify("A git-fixes check is already running; its progress is shown at the bottom.")
+        else:
+            self.check_gitfixes()
+
+    @work(group="gitfixes", exclusive=True, exit_on_error=False)
+    async def check_gitfixes(self) -> None:
+        self.gitfixes_checked = datetime.now()
+        waiting = "waiting for the CVE check…" if self.kernel_lock.locked() else "starting…"
+        self.jobs.start("gitfixes", "Git-fixes", waiting)
+        self.show_gitfix_check(waiting)
+        self.populate_gitfixes(self.store.annotations())  # the tab title shows ⟳
+        self.update_detail()
+
+        def progress(text: str, done: int, total: int) -> None:
+            self.jobs.update("gitfixes", text, done, total)
+            self.show_gitfix_check(text)
+
+        try:
+            async with self.kernel_lock:
+                self.gitfix_problems = await gitfixes.check(self.config.kernel, self.store, progress)
+        except Exception as exc:  # git missing, repo gone, ...
+            self.gitfix_problems = [f"{type(exc).__name__}: {exc}"]
+        finally:
+            self.jobs.finish("gitfixes")
+            self.show_gitfix_check("")
+        for problem in self.gitfix_problems[:3]:
+            self.notify(problem, title="Git-fixes", severity="error", timeout=30, markup=False)
+        self.update_gitfix_states()
+
+    def show_gitfix_check(self, text: str) -> None:
+        """The line above the list while a check runs; "" hides it."""
+        status = self.query_one("#gitfix-status", Static)
+        status.update(f"⟳ Checking for git-fixes: {text}")
+        status.display = bool(text)
+
+    @work(group="gitfix-states", exclusive=True, exit_on_error=False)
+    async def update_gitfix_states(self) -> None:
+        """Which listed fixes are in my work branch, for-next or merged by now (reads git, no fetch)."""
+        if not gitfixes.unavailable(self.config.kernel):
+            try:
+                self.gitfix_states = await gitfixes.branch_states(self.config.kernel, self.store)
+            except SourceError as exc:
+                self.notify(str(exc), title="Git-fixes", severity="error", markup=False)
+        self.populate_all()
+
+    def populate_gitfixes(self, annotations) -> None:
+        cfg = self.config.kernel
+        items = gitfixes.combine(cfg, self.store, self.gitfix_states)
+        self.gitfix_items = {i.key: i for i in items}
+        self.gitfix_selected &= set(self.gitfix_items)
+        query = self.query_one("#gitfix-filter", FilterInput).value
+        found = [i for i in items if gitfixes.matches(i, query)]
+        self.show_categories(items, found)
+        shown = [i for i in found if self.gitfix_category in ("", gitfixes.category(i))]
+        rows = []
+        for item in shown:
+            branches = Text("  ").join(Text(f"{b} {s}", style=gitfixes.STATE_STYLES[s])
+                                       for b, s in item.extra["branches"].items())
+            # One word when the branches agree; the details have each.
+            applies = Text(" ").join(Text(r or "?", style=gitfixes.APPLIES_STYLES[r])
+                                     for r in dict.fromkeys(item.extra["apply"].values()))
+            marks = Text("● " if item.key in self.gitfix_selected else "  ", style="bold green")
+            rows.append((marks + self.markers(item.key, annotations=annotations), item.id,
+                         Text(item.extra["category"]), "yes" if item.extra["stable"] else "", applies, branches,
+                         Text(f"{item.extra['cve']} ".lstrip(), style="bold red") + Text(truncate(item.title)),
+                         short_time(item.updated)))
+        self.fill(self.table("gitfixes"), rows, [i.key for i in shown])
+        needed = sum(i.status == "needed" and not i.extra["hidden"] for i in items)
+        chosen = f", {len(self.gitfix_selected)} selected" if self.gitfix_selected else ""
+        busy = ", ⟳" if self.jobs.running("gitfixes") else ""
+        label = "off" if gitfixes.unavailable(cfg) else f"{needed}{chosen}{busy}"
+        self.query_one(TabbedContent).get_tab("gitfixes").label = f"Git-fixes ({label})"
+
+    def show_categories(self, items: list[Item], found: list[Item]) -> None:
+        """The line above the list: every category with its number of fixes matching the filter, biggest first."""
+        total = Counter(gitfixes.category(i) for i in items)
+        counts = Counter(gitfixes.category(i) for i in found)
+        if self.gitfix_category not in total:
+            self.gitfix_category = ""
+        # Ordered by the unfiltered size, so they stay in place while a filter is typed.
+        self.gitfix_categories = ["", *sorted(total, key=lambda c: (-total[c], c))]
+        line = Content("  ").join(
+            Content.from_markup(f"[@click=app.show_category({i})]$name[/]", name=f" {c or 'All'} "
+                                f"{counts[c] if c else len(found)} ")
+            .stylize("reverse bold" if c == self.gitfix_category else "")
+            for i, c in enumerate(self.gitfix_categories))
+        self.query_one("#gitfix-categories", Static).update(line)
+
+    def action_show_category(self, index: int) -> None:
+        self.gitfix_category = self.gitfix_categories[index % len(self.gitfix_categories)]
+        self.populate_gitfixes(self.store.annotations())
+        self.update_detail()
+
+    def action_next_category(self, step: int) -> None:
+        self.action_show_category(self.gitfix_categories.index(self.gitfix_category) + step)
+
+    def gitfix_summary(self) -> Item | None:
+        """The Overview's one line for the whole list."""
+        needed = [i for i in self.gitfix_items.values() if i.status == "needed" and not i.extra["hidden"]]
+        if not needed:
+            return None
+        per_branch = {b: sum(i.extra["branches"].get(b) == "needed" for i in needed)
+                      for b in self.config.kernel.gitfix_branches}
+        stable = sum(i.extra["stable"] for i in needed)
+        title = ", ".join(f"{b}: {n}" for b, n in per_branch.items() if n)
+        return Item("gitfixes", "summary", f"Upstream fixes for my backports ({title}; {stable} tagged for stable)",
+                    status=f"{len(needed)} needed", detail="Press 8 for the list.")
+
+    def selected_fixes(self) -> list[Item]:
+        """The marked fixes, or the one under the cursor."""
+        if self.gitfix_selected:
+            return [self.gitfix_items[key] for key in self.gitfix_selected]
+        item = self.selected()
+        return [item] if isinstance(item, Item) and item.kind == "gitfix" else []
+
+    def action_view_fix(self) -> None:
+        item = self.selected()
+        if isinstance(item, Item) and item.kind == "gitfix":
+            self.view_fix(item)
+
+    @work(group="view-fix", exclusive=True, exit_on_error=False)
+    async def view_fix(self, item: Item) -> None:
+        """The upstream commit in the patch viewer (tig)."""
+        try:
+            text = await gitfixes.show(self.config.kernel, item.extra["sha"])
+        except SourceError as exc:
+            self.notify(str(exc), title="Can't show the commit", severity="error")
+            return
+        await ScreenUi(self.screen, self.config.kernel.viewer).view(f"{item.id}: {item.title}", text)
+
+    def action_select_fix(self) -> None:
+        table = self.table("gitfixes")
+        if key := self.row_key(table):
+            self.gitfix_selected ^= {key}
+            self.populate_gitfixes(self.store.annotations())
+            table.action_cursor_down()
+
+    def action_hide_fix(self) -> None:
+        for item in self.selected_fixes():
+            self.store.hide_gitfix(item.extra["sha"], list(item.extra["branches"]), item.title,
+                                   hide=not item.extra["hidden"])
+        self.gitfix_selected.clear()
+        self.populate_all()
+
+    def action_filter_fixes(self) -> None:
+        self.query_one("#gitfix-filter", FilterInput).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "gitfix-filter":
+            self.populate_gitfixes(self.store.annotations())
+            self.update_detail()
+
     def update_subtitle(self) -> None:
         parts = [f"{label} {self.state.get(name, '')}".strip() for name, (label, _) in SOURCES.items()]
         if self.config.kernel.enabled:
@@ -510,6 +741,7 @@ class Dashboard(App):
                 tab.label = f"{label} ({len(rows)}{f', {attention}!' if attention else ''})"
 
         self.populate_cves(annotations)
+        self.populate_gitfixes(annotations)
 
         topics = self.store.topics()
         status_style = {"active": "bold green", "open": "", "done": "dim"}
@@ -625,6 +857,15 @@ class Dashboard(App):
                     "Topic", str(topic.id), Text(topic.status, style="bold green"),
                     cell(no_deadline), truncate(topic.title), short_time(topic.updated),
                 )))
+        fixes = [i for i in self.gitfix_items.values() if annotations.get(i.key, (False, ""))[0]]
+        if summary := self.gitfix_summary():
+            fixes.append(summary)
+        for item in fixes:
+            entries.append((1, None, item.key, (
+                self.markers(item.key, annotations=annotations), "Git-fixes",
+                "" if item.id == "summary" else item.id, item.status, cell(no_deadline),
+                Text(truncate(item.title)), short_time(item.updated),
+            )))
         # Needs attention first, then pinned/active; soonest deadline first within each.
         entries.sort(key=lambda e: (e[0], e[1] is None, e[1] or 0))
         entries = [(rank, key, row) for rank, _, key, row in entries]
@@ -665,6 +906,8 @@ class Dashboard(App):
             return self.store.journal_entry(int(ident))
         if source == "cves":
             return self.cve_items.get(key)
+        if source == "gitfixes":
+            return self.gitfix_summary() if ident == "summary" else self.gitfix_items.get(key)
         return self.items.get(source, {}).get(key)
 
     # Detail pane
@@ -702,6 +945,13 @@ class Dashboard(App):
                 text.append("No CVEs tracked yet. They come from the open bugs assigned to you; press c to "
                             "check now (fetches kernel-source first).")
                 widget.update(text)
+            elif tab == "gitfixes":
+                problems = "\n".join(self.gitfix_problems)
+                hint = gitfixes.unavailable(self.config.kernel) or problems or (
+                    "No fixes match the filter." if self.gitfix_items else
+                    "Checking; the list appears when it's done." if self.jobs.running("gitfixes") else
+                    "No missing fixes known for your backports. Press c to check now.")
+                widget.update(Text(hint))
             elif tab == "topics":
                 widget.update("No topics yet. Press [b]n[/b] to create one.")
             elif tab == "journal":
@@ -870,16 +1120,34 @@ class Dashboard(App):
                         severity="warning")
             return
         selected = self.selected()
-        plan = None
-        if isinstance(selected, Item) and selected.kind == "cve":
+        plan, fixes = None, {}
+        if self.query_one(TabbedContent).active == "gitfixes":
+            chosen = self.selected_fixes()
+            cves = [i for i in chosen if i.extra["cve"]]
+            if cves and len(chosen) > 1:  # one References value per run
+                self.notify(f"Left out {', '.join(i.extra['cve'] for i in cves)}: backport it on its own, so it gets "
+                            "the CVE's references.", severity="warning")
+                chosen = [i for i in chosen if not i.extra["cve"]]
+            elif cves:
+                cve = cves[0].extra["cve"]
+                plan = backport.plan_from_check(cve, (self.store.cve(cve) or {}).get("output", ""))
+            fixes = gitfixes.to_backport(chosen, self.config.kernel.gitfix_branches)
+            if chosen and not fixes:
+                self.notify("Already backported; it's waiting to be pushed or merged.")
+                return
+        elif isinstance(selected, Item) and selected.kind == "cve":
             row = self.store.cve(selected.id) or {}
             plan = backport.plan_from_check(selected.id, row.get("output", ""))
 
         def start(request: dict | None) -> None:
             if request:
-                self.push_screen(BackportScreen(self.config, request))
+                self.push_screen(BackportScreen(self.config, request), done)
 
-        self.push_screen(BackportDialog(plan, self.config.kernel.branch_suffix), start)
+        def done(_: None) -> None:
+            self.gitfix_selected.clear()
+            self.update_gitfix_states()
+
+        self.push_screen(BackportDialog(plan, self.config.kernel.branch_suffix, fixes), start)
 
     def action_settings(self) -> None:
         def saved(changed: bool | None) -> None:

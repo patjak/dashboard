@@ -193,6 +193,8 @@ def check_tools(config: Config) -> list[Finding]:
     diff_viewer = (k.diff_viewer or "").split()
     if diff_viewer:
         wanted.append((diff_viewer[0], "warn", "side-by-side review (falls back to a built-in view)"))
+    if k.gitfix_branches:
+        wanted.append(("git-fixes", "warn", "the Git-fixes tab"))
     missing = [(tool, level, use) for tool, level, use in wanted if not shutil.which(tool)]
     if not missing:
         return [Finding("tools", "ok", "all found: " + ", ".join(t for t, _, _ in wanted))]

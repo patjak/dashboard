@@ -69,6 +69,11 @@ SECTIONS = (
         Setting("fetch", "git fetch first", "Run git fetch origin before each check"),
         Setting("check_script", "Run check-kernel-fix", "Find which branches still need a fix (slow)"),
         Setting("refresh_hours", "Script cache (hours)", "Re-run check-kernel-fix per CVE after this long"),
+        Setting("gitfix_branches", "Git-fixes branches", "Comma separated; the Git-fixes tab lists upstream fixes "
+                "for patches you backported to these"),
+        Setting("gitfix_hours", "Git-fixes cache (hours)", "Check again after this long"),
+        Setting("gitfix_fetch", "Fetch upstream for git-fixes", "git fetch in the upstream clone first, at most "
+                "once per that time (remote refs only)"),
         Setting("linux_git", "Upstream Linux clone", "Where backported commits come from. Empty: $LINUX_GIT"),
         Setting("branch_suffix", "Work branch suffix", "Backports are committed to the local <branch><suffix>"),
         Setting("worktree_dir", "Worktree directory", "One git worktree per work branch; your checkout is "

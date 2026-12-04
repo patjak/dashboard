@@ -210,6 +210,46 @@ refresh_hours = 6         # re-run check-kernel-fix for my CVEs after this long
 watch_refresh_hours = 24  # ... and for the ones that were mine once
 ```
 
+## Git-fixes
+
+The Git-fixes tab (`8`) lists upstream commits that fix patches *you* backported
+and that the branch doesn't have yet. It needs the `git-fixes` package and an
+upstream clone (`linux_git` or `$LINUX_GIT`).
+
+- **Checking:** once a day in the background, or with `c` on the tab. It reads
+  `origin/<branch>`, so your checkout isn't touched. Blacklisted commits are left
+  out. The upstream clone is fetched first (remote refs only).
+  While it runs, a line above the list shows the progress and the tab title ⟳.
+- **Applies:** whether the fix applies to the branch on its own, at its sorted place
+  in `series.conf`: `clean`, `conflicts` (needs adapting), `breaks` (applies, but a
+  later patch then fails) or `?` (not checked). It's only tried when your
+  kernel-source checkout has no uncommitted changes, in a temporary worktree in
+  `scratch_dir` (about 2 GB, removed afterwards). Needs `rapidquilt`. Results are
+  kept until the branch moves.
+- **States per branch:** needed, local (in `<branch>-for-next`), pushed (in your
+  for-next on origin). Merged ones disappear.
+- **Category:** the SUSE subsystem, e.g. GRAPHICS or COMPUTE ACCELERATION, from
+  `suse-get-maintainers`. The line above the list has them all with their number
+  of fixes: `g` shows the next one, `G` the previous, or click one. "All" shows
+  everything.
+- **Filter** with `/`: words, a category, a branch, `:clean`, `:conflicts`,
+  `:breaks`, `:stable` (tagged for stable) or `:hidden`. Enter or Esc goes back to the list.
+- **View** with Enter or a double click: the upstream commit opens in `viewer`
+  (default `tig`).
+- **Backport** with `b`: the selected fixes (`space`), or the one under the
+  cursor, with `git-fixes` as References. A fix for a CVE you track is labelled
+  and gets the CVE's references, so it's backported on its own.
+- **Hide** with `h`. `:hidden` finds it again, and `h` brings it back.
+
+The Overview has one line with the totals; pin (`p`) single fixes to see them there.
+
+```toml
+[kernel]
+gitfix_branches = ["SL-16.1", "SL-16.0"]
+gitfix_hours = 24
+gitfix_fetch = true
+```
+
 ## Backporting
 
 `b` (on a CVE row it is pre-filled from `check-kernel-fix`) or
