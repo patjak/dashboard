@@ -16,7 +16,7 @@ from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.widgets import DataTable, Footer, Header, Static, TabbedContent, TabPane
 
-from dashboard import askpass, backport, doctor, legacy, locks, logs, report
+from dashboard import askpass, backport, doctor, legacy, locks, logs, mail, report
 from dashboard.config import CONFIG_PATH, DATA_DIR, Config, load_config
 from dashboard.models import TOPIC_STATUSES, Item, JournalEntry, Topic, report_label
 from dashboard.screens import (
@@ -905,6 +905,8 @@ def run_report(config: Config, store: Store, args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(exc, file=sys.stderr)
         return 2
+    if args.mail:
+        return run_mail(config, store, period, args)
     if args.ai and not config.ollama.enabled:
         print(f"--ai needs a model under [ollama] in {config.path}", file=sys.stderr)
         return 2
@@ -928,6 +930,55 @@ def run_report(config: Config, store: Store, args: argparse.Namespace) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     print(path)
+    return 0
+
+
+def run_mail(config: Config, store: Store, period: report.Period, args: argparse.Namespace) -> int:
+    """Mail the saved report file (what you edited), after showing it and asking."""
+    cfg = config.mail
+    path = report.report_path(config, period)
+    if not path.exists():
+        print(f"{path} doesn't exist: save the report first (in the TUI, or dashboard report --save)",
+              file=sys.stderr)
+        return 1
+    text = path.read_text()
+    kind = args.mail if args.mail in ("test", "list") else "other"
+    try:
+        to = mail.target(cfg, kind, args.mail)
+        msg = mail.build_message(cfg, text, to, asyncio.run(mail.sender(cfg)))
+    except SourceError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(mail.preview(cfg, msg, to))
+    if args.dry_run:
+        try:
+            print("\n=== msmtp --pretend (no connection made)\n" + asyncio.run(mail.pretend(cfg)))
+        except SourceError as exc:
+            print(f"msmtp --pretend failed: {exc}", file=sys.stderr)
+        print(f"\nDRY RUN: nothing was sent to {to.label}.")
+        return 0
+    before = [s for s in store.sent(period.label) if s["kind"] == to.kind]
+    if before:
+        print(f"\nNote: already sent to {before[-1]['recipients']} at {before[-1]['sent_at']} (UTC).")
+    if not args.yes:
+        try:
+            if to.kind == "list":
+                answer = input(f"\nThis mails the report to {to.label}. Type send to go ahead: ").strip().lower()
+                go = answer == "send"
+            else:
+                go = input(f"\nSend it to {to.label}? [y/N] ").strip().lower() in ("y", "yes")
+        except (EOFError, KeyboardInterrupt):
+            go = False
+        if not go:
+            print("Not sent.")
+            return 1
+    try:
+        asyncio.run(mail.send(cfg, msg, to))
+    except SourceError as exc:
+        print(f"Not sent: {exc}", file=sys.stderr)
+        return 1
+    store.record_sent(period.label, to.kind, to.label, msg["Subject"], msg["Message-ID"])
+    print(f"Sent to {to.label}.")
     return 0
 
 
@@ -1057,6 +1108,10 @@ def main() -> None:
     rep.add_argument("--ai", action="store_true", help="let the Ollama model write the item descriptions")
     rep.add_argument("--save", action="store_true", help="write the report .txt instead of printing it")
     rep.add_argument("--force", action="store_true", help="with --save, overwrite an existing report")
+    rep.add_argument("--mail", metavar="TO", help="mail the saved report: test, list, or an address "
+                     "(shows it and asks first)")
+    rep.add_argument("--dry-run", action="store_true", help="with --mail: show the email, send nothing")
+    rep.add_argument("--yes", action="store_true", help="with --mail: don't ask (sends to the list too!)")
     bp = commands.add_parser("backport", help="backport upstream commits to a kernel-source branch (never pushes)")
     bp.add_argument("commits", nargs="*", help="upstream commit hashes (default with --cve: from check-kernel-fix)")
     bp.add_argument("--branch", "-b", help="target branch, e.g. SL-16.0; work goes to <branch><suffix>")

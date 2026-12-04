@@ -80,6 +80,16 @@ CREATE TABLE IF NOT EXISTS cve_branches (
     merged_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (cve, branch)
 );
+-- Weekly reports mailed (dashboard.mail).
+CREATE TABLE IF NOT EXISTS mail_sent (
+    id         INTEGER PRIMARY KEY,
+    sent_at    TEXT NOT NULL,
+    period     TEXT NOT NULL,              -- e.g. 2026-W48 or 2026-W46..2026-W48
+    kind       TEXT NOT NULL,              -- test, list, other
+    recipients TEXT NOT NULL,
+    subject    TEXT NOT NULL,
+    message_id TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS cache (
     source  TEXT PRIMARY KEY,
     fetched TEXT NOT NULL,
@@ -302,6 +312,16 @@ class Store:
             for row in self.db.execute("SELECT cve FROM cves WHERE mine = 1").fetchall():
                 if row["cve"] not in mine:
                     self.db.execute("UPDATE cves SET mine = 0, released_at = ? WHERE cve = ?", (stamp, row["cve"]))
+
+    def record_sent(self, period: str, kind: str, recipients: str, subject: str, message_id: str) -> None:
+        with self.db:
+            self.db.execute("INSERT INTO mail_sent (sent_at, period, kind, recipients, subject, message_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?)", (now(), period, kind, recipients, subject, message_id))
+
+    def sent(self, period: str) -> list[dict]:
+        """Mails of the report for ``period``, oldest first."""
+        rows = self.db.execute("SELECT * FROM mail_sent WHERE period = ? ORDER BY sent_at", (period,))
+        return [dict(r) for r in rows]
 
     def cve_branches(self, cve: str | None = None) -> list[dict]:
         if cve is None:

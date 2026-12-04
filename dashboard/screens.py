@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 
 from rich.text import Text
 from textual import work
@@ -16,9 +17,10 @@ from textual.widgets import (
 )
 from textual.widgets.option_list import Option
 
-from dashboard import backport, logs, report, settings
+from dashboard import backport, logs, mail, report, settings
 from dashboard.config import Config
 from dashboard.models import RATINGS, JournalEntry, Topic
+from dashboard.sources import SourceError
 from dashboard.store import Store
 
 DIALOG_CSS = """
@@ -277,6 +279,7 @@ class ReportScreen(Screen):
         Binding("ctrl+r", "regenerate", "Regenerate", priority=True),
         Binding("ctrl+g", "regenerate(True)", "AI write", priority=True),
         Binding("ctrl+k", "toggle_kernel", "Kernel info", priority=True),
+        Binding("ctrl+e", "email", "Email…", priority=True),
         Binding("escape", "close", "Close", priority=True),
     ]
 
@@ -290,13 +293,91 @@ class ReportScreen(Screen):
         self.loading = False
 
     def compose(self) -> ComposeResult:
-        yield Label(f"Report for {self.period.label}  →  {self.path}", id="heading")
+        yield Label(self.heading(), id="heading")
         with Horizontal():
             yield TextArea(id="report", soft_wrap=False, show_line_numbers=False)
             with Vertical(id="kernel-pane"):
                 yield Label("What the AI gets from kernel-source (read-only; ctrl+k hides it)")
                 yield TextArea(id="kernel-info", read_only=True, soft_wrap=True, show_line_numbers=False)
         yield Footer()
+
+    def heading(self) -> str:
+        text = f"Report for {self.period.label}  →  {self.path}"
+        if sent := self.store.sent(self.period.label):
+            last = sent[-1]
+            when = datetime.fromisoformat(last["sent_at"]).astimezone().strftime("%a %Y-%m-%d %H:%M")
+            text += f"  ·  mailed to {last['recipients']} {when}"
+        return text
+
+    def action_email(self) -> None:
+        if self.loading:
+            return
+        if not self.editor.text.strip():
+            self.notify("The report is empty.", severity="warning")
+            return
+        self.email_report()
+
+    @work(exclusive=True, exit_on_error=False)
+    async def email_report(self) -> None:
+        """Mail the draft as shown: pick the address, check the preview, confirm, send. Nothing goes out unasked."""
+        cfg = self.config.mail
+        text = self.editor.text
+        choices = []
+        if cfg.test_to:
+            choices.append(("t", f"test: {cfg.test_to}"))
+        if cfg.to:
+            choices.append(("l", f"the list: {cfg.to}" + (f" (cc {', '.join(cfg.cc)})" if cfg.cc else "")))
+        choices += [("o", "another address…"), ("d", "dry run: show the email, send nothing"), ("c", "cancel")]
+        key = await self.app.push_screen_wait(ChoiceScreen("Email the report to", choices, "t" if cfg.test_to else "d"))
+        if key in ("c", backport.ABORT):
+            return
+        try:
+            if key == "o":
+                address = (await self.app.push_screen_wait(TextScreen("Send it to which address?")) or "").strip()
+                if not address:
+                    return
+                to = mail.target(cfg, "other", address)
+            elif key == "d":
+                to = mail.target(cfg, "test") if cfg.test_to else mail.target(cfg, "list")
+            else:
+                to = mail.target(cfg, "test" if key == "t" else "list")
+            msg = mail.build_message(cfg, text, to, await mail.sender(cfg))
+        except SourceError as exc:
+            self.notify(str(exc), title="Can't mail the report", severity="error", timeout=20)
+            return
+        if key == "d":
+            try:
+                settings = await mail.pretend(cfg)
+            except SourceError as exc:
+                settings = f"msmtp --pretend failed: {exc}"
+            await self.app.push_screen_wait(ViewScreen(
+                "Dry run: nothing is sent",
+                f"DRY RUN: this is what would go to {to.label}; nothing was sent.\n\n"
+                f"{mail.preview(cfg, msg, to)}\n\n=== msmtp --pretend (no connection made)\n{settings}"))
+            return
+        if self.editor.text != self.saved_text:  # mail what's saved, so the file matches what was sent
+            self.action_save()
+        await self.app.push_screen_wait(ViewScreen(f"Email to {to.label} (not sent yet)", mail.preview(cfg, msg, to)))
+        before = [s for s in self.store.sent(self.period.label) if s["kind"] == to.kind]
+        again = f" It was already sent there {before[-1]['sent_at'][:16].replace('T', ' ')} (UTC)." if before else ""
+        if to.kind == "list":
+            typed = await self.app.push_screen_wait(TextScreen(
+                f"This mails the report to {to.label}.{again} Type send to go ahead:"))
+            if (typed or "").strip().lower() != "send":
+                self.notify("Not sent.")
+                return
+        elif not await self.app.push_screen_wait(ConfirmScreen(f"Send the report to {to.label}?{again}")):
+            self.notify("Not sent.")
+            return
+        self.notify(f"Sending to {to.label}…")
+        try:
+            await mail.send(cfg, msg, to)
+        except SourceError as exc:
+            self.notify(str(exc), title="Not sent", severity="error", timeout=30)
+            return
+        self.store.record_sent(self.period.label, to.kind, to.label, msg["Subject"], msg["Message-ID"])
+        self.query_one("#heading", Label).update(self.heading())
+        self.notify(f"Sent to {to.label}.", title="Report mailed")
 
     def show_kernel_info(self, text: str) -> None:
         self.query_one("#kernel-info", TextArea).text = text

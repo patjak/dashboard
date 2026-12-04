@@ -230,12 +230,27 @@ async def run_checks(config: Config, full: bool = True) -> list[Finding]:
                      else _none("Jira", "off (no token)"))
     if config.ollama.model:
         tasks.append(check_service("ollama", "Ollama", config))
+    if config.mail.enabled:
+        tasks.append(check_mail(config))
     for result in await asyncio.gather(*tasks, return_exceptions=True):
         if isinstance(result, BaseException):
             findings.append(Finding("doctor", "fail", f"a check crashed: {type(result).__name__}: {result}"))
         else:
             findings += result
     return findings + check_tools(config) + check_space(config)
+
+
+async def check_mail(config: Config) -> list[Finding]:
+    """Can the report be mailed? msmtp --pretend only: no connection, nothing sent."""
+    from dashboard import mail
+    from dashboard.sources import SourceError
+
+    try:
+        frm = await mail.sender(config.mail)
+    except SourceError as exc:
+        return [Finding("mail", "warn", f"{exc} (mailing the report won't work)")]
+    return [Finding("mail", "ok", f"msmtp account {config.mail.account or 'default'} sends as {frm}; "
+                                  "Settings > Mail > Test checks the server")]
 
 
 async def _none(area: str, message: str) -> list[Finding]:

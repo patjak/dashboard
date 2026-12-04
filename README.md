@@ -70,6 +70,44 @@ work report - pjakobsson - week 48
   Committed: Update to version 26.40.40196.8
 ```
 
+### Mailing the report
+
+`ctrl+e` in the report screen mails the draft with msmtp. Nothing is sent
+without you choosing the address and confirming:
+
+1. **Choose:** the test address, the list, another address, or a dry run.
+   A dry run shows the email and msmtp's settings (`msmtp --pretend`, no
+   connection) and sends nothing.
+2. **Preview:** the whole email (From, To, Subject, Date, the body as it is
+   in the editor) and the msmtp command. Unsaved edits are saved first, so
+   the file matches what was sent.
+3. **Confirm:** "Send to …?" for the test or another address. For the list
+   you type `send`. If it was already sent there, it says when.
+4. **Send:** the message is piped to `msmtp -a <account>
+   --read-envelope-from -- <addresses>`. Errors are explained (VPN down,
+   login refused, certificate). The heading then shows "mailed to … <when>".
+
+On the command line it mails the saved report file:
+
+```sh
+dashboard report --weeks last --mail test --dry-run   # show it, send nothing
+dashboard report --weeks last --mail test             # asks y/N first
+dashboard report --weeks last --mail list             # asks you to type "send"
+```
+
+```toml
+[mail]
+account = "suse"                       # msmtp account (~/.msmtprc)
+sender = "pjakobsson@suse.de"          # empty: the account's from
+to = "suse-labs@suse.de"
+test_to = "you@example.com"
+cc = []
+subject = "{first_line}"               # the report's header line
+```
+
+Settings → Mail → Test runs `msmtp --pretend` and `--serverinfo`, which
+connects to the server but sends nothing. The doctor checks the account.
+
 ### AI-written descriptions
 
 With a model set under `[ollama]`, `ctrl+g` in the report screen (or
@@ -377,6 +415,7 @@ so the dashboard shows data immediately and works offline.
 | c     | check CVEs now (fetch + check-kernel-fix) |
 | b     | backport (pre-filled on a CVE row)       |
 | h     | mark a CVE as handled (CVEs tab)         |
+| ctrl+e | mail the report (report screen)         |
 | S     | settings                                 |
 | D     | doctor: check the setup                  |
 | x     | delete topic or journal entry            |

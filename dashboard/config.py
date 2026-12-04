@@ -77,6 +77,16 @@ diff_viewer = "nvim -R -O {left} {right}"   # side-by-side comparison of an AI s
 # editor = ""           # for "edit by hand" ({file} = the patch); empty: $VISUAL, $EDITOR, nvim, vim, vi
 alt_scan = true          # let alt-lookup build/refresh its database (weekly; a full scan is ~30 s)
 
+[mail]
+# Sending the weekly report with msmtp (ctrl+e in the report screen, or
+# `dashboard report --mail test|list|ADDRESS`). Nothing is sent without asking.
+# account = ""          # msmtp account; empty: msmtp's default
+# sender = ""           # From; empty: the account's from address
+to = ""                  # the list, e.g. suse-labs@suse.de
+test_to = ""             # an address of your own for trying it out
+cc = []
+subject = "{first_line}" # the report's header line
+
 [ollama]
 # Let a local model write the item descriptions of the weekly report
 # (ctrl+g in the report screen, or `dashboard report --ai`).
@@ -214,6 +224,20 @@ class ReportConfig:
 
 
 @dataclass
+class MailConfig:
+    account: str = ""  # msmtp account (msmtp -a); empty: msmtp's default account
+    sender: str = ""  # the From address; empty: the account's "from" in the msmtp config
+    to: str = ""  # where the report goes, e.g. the SUSE Labs list
+    test_to: str = ""  # an address of your own for trying it out
+    cc: list[str] = field(default_factory=list)  # also on sends to the list
+    subject: str = "{first_line}"  # {first_line}: the report's header line
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.to or self.test_to)
+
+
+@dataclass
 class Config:
     bugzilla: BugzillaConfig
     jira: JiraConfig
@@ -221,6 +245,7 @@ class Config:
     report: ReportConfig = field(default_factory=ReportConfig)
     ollama: OllamaConfig = field(default_factory=OllamaConfig)
     kernel: KernelConfig = field(default_factory=KernelConfig)
+    mail: MailConfig = field(default_factory=MailConfig)
     path: Path = CONFIG_PATH
     problems: list[str] = field(default_factory=list)  # what was wrong in the file; defaults were used
 
@@ -322,8 +347,9 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     ollama = _section(data, OllamaConfig, "ollama", problems)
 
     kernel = _section(data, KernelConfig, "kernel", problems)
+    mail = _section(data, MailConfig, "mail", problems)
     if not kernel.user and (kernel.path / ".git").exists():
         kernel.user = _git_user(kernel.path)
 
-    return Config(bugzilla=bz, jira=jira, obs=obs, report=report, ollama=ollama, kernel=kernel, path=path,
-                  problems=problems)
+    return Config(bugzilla=bz, jira=jira, obs=obs, report=report, ollama=ollama, kernel=kernel, mail=mail,
+                  path=path, problems=problems)

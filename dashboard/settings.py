@@ -19,7 +19,7 @@ from typing import get_origin, get_type_hints
 import httpx
 
 from dashboard.config import (
-    BugzillaConfig, JiraConfig, KernelConfig, ObsConfig, OllamaConfig, ReportConfig,
+    BugzillaConfig, JiraConfig, KernelConfig, MailConfig, ObsConfig, OllamaConfig, ReportConfig,
     _bugzillarc_key, _git_user, _oscrc_user,
 )
 
@@ -103,6 +103,16 @@ SECTIONS = (
         Setting("attempts", "Attempts per patch", "Each retry gets the previous apply or compile errors"),
         Setting("compile_check", "Compile check", "Build the touched objects before offering an adapted patch"),
     )),
+    Section("mail", "Mail", MailConfig, (
+        Setting("to", "List address", "Where the weekly report goes, e.g. suse-labs@suse.de"),
+        Setting("test_to", "Test address", "An address of your own, for trying it out"),
+        Setting("account", "msmtp account", "From ~/.msmtprc (msmtp -a). Empty: msmtp's default account"),
+        Setting("sender", "From", "Empty: the msmtp account's from address"),
+        Setting("cc", "Cc on list mails", "Comma separated; empty for none"),
+        Setting("subject", "Subject", "{first_line} is the report's header line"),
+    ), help="ctrl+e in the report screen mails the report. It always asks which address and shows the "
+            "email first; nothing is sent otherwise. Test: msmtp --pretend and --serverinfo (connects to "
+            "the server, sends nothing)."),
     Section("report", "Report", ReportConfig, (
         Setting("name", "Name", "Shown in the report header, e.g. your login"),
         Setting("header", "Header", "Placeholders: {name} {weeks} {week} {year} {start} {end}"),
@@ -372,6 +382,21 @@ async def test_ollama(values: dict) -> str:
     return message
 
 
+async def test_mail(values: dict) -> str:
+    from dashboard import mail
+    from dashboard.sources import SourceError
+
+    cfg = section_config(SECTION["mail"], values)
+    try:
+        await mail.pretend(cfg)
+        frm = await mail.sender(cfg)
+        info = await mail.serverinfo(cfg)
+    except SourceError as exc:
+        raise TestFailed(str(exc)) from None
+    server = next((line.strip() for line in info.splitlines() if "server at" in line.lower()), "the server")
+    return f"msmtp can send as {frm}: reached {server.rstrip(':')} (no mail was sent)"
+
+
 TESTS = {"bugzilla": test_bugzilla, "jira": test_jira, "obs": test_obs, "kernel": test_kernel,
-         "ollama": test_ollama}
+         "ollama": test_ollama, "mail": test_mail}
 
