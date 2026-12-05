@@ -70,8 +70,7 @@ def truncate(text: str, width: int = TITLE_WIDTH) -> str:
 
 # Actions that belong to one tab; their keys are hidden and dead elsewhere.
 TAB_ACTIONS = {"mark_handled": "cves", "check_gitfixes": "gitfixes", "select_fix": "gitfixes",
-               "hide_fix": "gitfixes", "filter_fixes": "gitfixes", "next_category": "gitfixes",
-               "view_fix": "gitfixes"}
+               "hide_fix": "gitfixes", "filter_fixes": "gitfixes", "next_category": "gitfixes"}
 
 
 class FilterInput(Input):
@@ -83,15 +82,15 @@ class FilterInput(Input):
         self.app.active_table().focus()
 
 
-class FixTable(DataTable):
-    """The git-fixes list: Enter or a double click shows the commit."""
+class CommitTable(DataTable):
+    """A list of upstream commits (git-fixes, CVEs): Enter or a double click shows the commit."""
 
-    BINDINGS = [Binding("enter", "app.view_fix", "View")]
+    BINDINGS = [Binding("enter", "app.view_commit", "View commit")]
 
     def on_click(self, event: events.Click) -> None:
         # Not RowSelected: that also comes from a single click on the current row.
         if event.chain == 2 and event.style.meta.get("row", -1) >= 0:
-            self.app.action_view_fix()
+            self.app.action_view_commit()
 
 
 class Dashboard(App):
@@ -189,7 +188,7 @@ class Dashboard(App):
                 with TabPane(label, id=name):
                     yield DataTable(id=f"table-{name}")
             with TabPane("CVEs", id="cves"):
-                yield DataTable(id="table-cves")
+                yield CommitTable(id="table-cves")
             with TabPane("Topics", id="topics"):
                 yield DataTable(id="table-topics")
             with TabPane("Journal", id="journal"):
@@ -199,7 +198,7 @@ class Dashboard(App):
                                   ":hidden)  ·  space select  ·  b backport  ·  h hide  ·  g category  ·  c check now")
                 yield Static(id="gitfix-categories")
                 yield Static(id="gitfix-status", markup=False)  # shown while a check runs
-                yield FixTable(id="table-gitfixes")
+                yield CommitTable(id="table-gitfixes")
         with VerticalScroll(id="detail"):
             yield Static(id="detail-text")
         yield JobBar(id="jobs")
@@ -669,20 +668,29 @@ class Dashboard(App):
         item = self.selected()
         return [item] if isinstance(item, Item) and item.kind == "gitfix" else []
 
-    def action_view_fix(self) -> None:
+    def action_view_commit(self) -> None:
         item = self.selected()
-        if isinstance(item, Item) and item.kind == "gitfix":
-            self.view_fix(item)
+        if not isinstance(item, Item):
+            return
+        if item.kind == "gitfix":
+            self.view_commit(item, [item.extra["sha"]])
+        elif item.kind == "cve":
+            if item.extra["commits"]:
+                self.view_commit(item, item.extra["commits"])
+            else:
+                self.notify(f"No upstream commit known for {item.id} (check-kernel-fix hasn't named one).",
+                            severity="warning")
 
-    @work(group="view-fix", exclusive=True, exit_on_error=False)
-    async def view_fix(self, item: Item) -> None:
-        """The upstream commit in the patch viewer (tig)."""
+    @work(group="view-commit", exclusive=True, exit_on_error=False)
+    async def view_commit(self, item: Item, shas: list[str]) -> None:
+        """Upstream commits in the patch viewer (tig)."""
         try:
-            text = await gitfixes.show(self.config.kernel, item.extra["sha"])
+            text = await kernel.show(self.config.kernel, *shas)
         except SourceError as exc:
             self.notify(str(exc), title="Can't show the commit", severity="error")
             return
-        await ScreenUi(self.screen, self.config.kernel.viewer).view(f"{item.id}: {item.title}", text)
+        title = item.title if item.id in item.title else f"{item.id}: {item.title}"
+        await ScreenUi(self.screen, self.config.kernel.viewer).view(title, text)
 
     def action_select_fix(self) -> None:
         table = self.table("gitfixes")

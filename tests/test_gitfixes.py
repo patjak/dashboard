@@ -7,7 +7,7 @@ import pytest
 
 from dashboard.config import KernelConfig, load_config
 from dashboard.models import Item
-from dashboard.sources import SourceError, gitfixes
+from dashboard.sources import SourceError, gitfixes, kernel
 from dashboard.store import Store
 
 ME = "me@suse.de"
@@ -353,7 +353,7 @@ def test_enter_and_double_click_view_the_commit(monkeypatch, tmp_path):
         viewed.append(text[7])
 
     monkeypatch.setattr(gitfixes, "branch_states", branch_states)
-    monkeypatch.setattr(gitfixes, "show", show)
+    monkeypatch.setattr(kernel, "show", show)
     monkeypatch.setattr(ScreenUi, "view", view)
     app = Dashboard(cfg, store)
     monkeypatch.setattr(app, "action_refresh", lambda: None)
@@ -422,3 +422,55 @@ def test_cve_commits_are_tried_too(world):
     (ks / "blacklist.conf").write_text("# being edited\n")
     asyncio.run(kernel.update(cfg, store, cves))
     assert len(log.read_text().splitlines()) == 4 and applies()["CVE-2026-2"] == "conflicts"
+
+
+def test_the_commits_of_a_cve():
+    result = kernel.parse_check(
+        "Security fix for CVE-2026-1 bsc#1 with CVSS 5\n= 3c44cbcec5eb (\"drm: x\") merged v7.3\n"
+        "Link: https://git.kernel.org/linus/3c44cbcec5eb370713bbd2c315ed7c34d8ccec2b\n"
+        "SL-16.1: MANUAL: backport 3c44cbcec5eb370713bbd2c315ed7c34d8ccec2b (Fixes: 31f7efcdca4d)\n"
+        "SLE15-SP7: MANUAL: backport 0123456789ab (Fixes: 31f7efcdca4d)\nACTION NEEDED!\n")
+    assert result.upstream() == ["3c44cbcec5eb370713bbd2c315ed7c34d8ccec2b", "0123456789ab"]
+
+
+def test_enter_on_a_cve_views_its_commit(monkeypatch, tmp_path):
+    from dashboard.app import Dashboard
+    from dashboard.screens import ScreenUi
+
+    store = Store(":memory:")
+    store.save_cve("CVE-2026-1", bug="1", title="CVE-2026-1: kernel: one", summary="NO ACTION NEEDED",
+                   output="Link: https://git.kernel.org/linus/" + "a" * 40 + "\nNO ACTION NEEDED: all there\n")
+    store.save_cve("CVE-2026-2", bug="2", title="CVE-2026-2: kernel: two", output="")
+    shown, viewed = [], []
+
+    async def show(cfg, *shas):
+        shown.append(shas)
+        return "commit"
+
+    async def view(self, title, text):
+        viewed.append(title)
+
+    monkeypatch.setattr(kernel, "show", show)
+    monkeypatch.setattr(ScreenUi, "view", view)
+    app = Dashboard(load_config(tmp_path / "config.toml"), store)
+    monkeypatch.setattr(app, "action_refresh", lambda: None)
+
+    async def run():
+        async with app.run_test(size=(180, 45)) as pilot:
+            await pilot.press("5")
+            await pilot.pause()
+            assert app.query_one("TabbedContent").active == "cves"
+            table = app.table("cves")
+            rows = [str(table.get_row_at(i)[1]) for i in range(table.row_count)]
+            table.move_cursor(row=rows.index("CVE-2026-1"))
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert shown == [("a" * 40,)] and viewed == ["CVE-2026-1: kernel: one"]
+            table.move_cursor(row=rows.index("CVE-2026-2"))
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert len(shown) == 1  # nothing known: a warning instead
+
+    asyncio.run(run())

@@ -22,6 +22,7 @@ from pathlib import Path
 from dashboard.config import KernelConfig
 from dashboard.models import Item
 from dashboard.sources import SourceError, applytest
+from dashboard.sources.kernel import show  # noqa: F401  (the commit view)
 from dashboard.sources.kernel import error_text, fetch_origin, parse_check, run, run_full, stale
 
 UPSTREAM = "origin/master"
@@ -56,15 +57,6 @@ def due(cfg: KernelConfig, store) -> bool:
     return any(c is None or stale(c[0], cfg.gitfix_hours)
                or any("category" not in i.extra or "applies" not in i.extra for i in c[1])  # listed by an older version
                for c in cached)
-
-
-async def show(cfg: KernelConfig, sha: str) -> str:
-    """The upstream commit: message, changed files and diff."""
-    code, out, err = await run_full(cfg, "git", "-C", str(cfg.linux_path), "show", "--no-color", "--no-ext-diff",
-                                    "--format=fuller", "--stat", "--patch", sha)
-    if code != 0:
-        raise SourceError(f"git show {sha[:12]} in {cfg.linux_path} failed ({error_text(err)})")
-    return out
 
 
 async def fetch_upstream(cfg: KernelConfig) -> None:

@@ -171,6 +171,9 @@ kernel-source checkout has no uncommitted changes. A result is kept while the
 branch doesn't move, and for `refresh_hours` after it does. Nothing is shown
 when the commit isn't in your upstream clone yet.
 
+**View the commit** with Enter or a double click: the upstream fix (and any
+other commit `check-kernel-fix` names) opens in `viewer` (default `tig`).
+
 **Deadline:** the CVE bug's Bugzilla deadline is shown in its own column,
 e.g. `2026-12-01 in 3d`, and your CVEs are sorted by it, soonest first.
 

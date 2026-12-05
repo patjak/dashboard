@@ -103,11 +103,21 @@ class CheckResult:
     commits: dict[str, str] = field(default_factory=dict)  # branch -> upstream sha to backport
     pending: set[str] = field(default_factory=set)  # branches with a pending PR
     backported: set[str] = field(default_factory=set)
+    fixes: list[str] = field(default_factory=list)  # the upstream fix ("Link: …/linus/<sha>")
+
+    def upstream(self) -> list[str]:
+        """Every upstream commit named: the fix, then other commits to backport."""
+        found = list(self.fixes)
+        for sha in self.commits.values():
+            if not any(f.startswith(sha) or sha.startswith(f) for f in found):
+                found.append(sha)
+        return found
 
 
 ACTION_RE = re.compile(r"^(\S+): MANUAL: (might need )?backport\b(?: of)?\s*([0-9a-f]{7,40}\b)?")
 PENDING_RE = re.compile(r"^\s+WW pending PR through origin/users/[^/]+/(.+)/for-next\b")
 BACKPORTED_RE = re.compile(r"^\s+origin/(\S+) patches\.\S+")
+LINK_RE = re.compile(r"^Link: https?://git\.kernel\.org/linus/([0-9a-f]{7,40})\b")
 HEADER_RE = re.compile(r"^Security fix for (CVE-\S+)(?: bsc#(\d+))?(?: with CVSS ([\d.]+))?")
 
 
@@ -122,6 +132,9 @@ def parse_check(output: str) -> CheckResult:
             result.needed[m.group(1)] = "maybe" if m.group(2) else "needed"
             if m.group(3):
                 result.commits[m.group(1)] = m.group(3)
+        elif m := LINK_RE.match(line):
+            if m.group(1) not in result.fixes:
+                result.fixes.append(m.group(1))
         elif m := PENDING_RE.match(line):
             result.pending.add(m.group(1))
         elif line.startswith(("ACTION NEEDED", "NO ACTION NEEDED")):
@@ -154,6 +167,15 @@ async def check_kernel_fix(cfg: KernelConfig, cve: str) -> tuple[str, str]:
         return out, ""
     detail = error_text(err) or error_text(out) or f"exit {code}"
     return out, f"check-kernel-fix {cve} failed (keeping the previous result): {detail}"
+
+
+async def show(cfg: KernelConfig, *shas: str) -> str:
+    """Upstream commits from the Linux clone: message, changed files and diff."""
+    code, out, err = await run_full(cfg, "git", "-C", str(cfg.linux_path), "show", "--no-color", "--no-ext-diff",
+                                    "--format=fuller", "--stat", "--patch", *shas)
+    if code != 0:
+        raise SourceError(f"git show {' '.join(s[:12] for s in shas)} in {cfg.linux_path} failed ({error_text(err)})")
+    return out
 
 
 # Refs
@@ -606,6 +628,7 @@ def cve_items(store, bug_url: str, today: date | None = None) -> list[Item]:
             # Reassigned to someone else: theirs to finish, so no flag.
             attention=(unfinished or deadline["state"] == "late" and not owner) and owner != "reassigned",
             extra={"bug": row["bug"], "branches": [(b["branch"], b["state"]) for b in branches],
+                   "commits": parse_check(row["output"]).upstream(),
                    "applies": {b["branch"]: applies_of(b) for b in branches if applies_of(b)},
                    "owner": owner, "not_handled": not_handled(branches), "deadline": deadline},
         ))
