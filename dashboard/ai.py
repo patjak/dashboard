@@ -13,6 +13,7 @@ from collections.abc import Callable
 
 import httpx
 
+from dashboard import ollama
 from dashboard.config import OllamaConfig
 from dashboard.sources import SourceError
 
@@ -95,7 +96,7 @@ async def summarize(client: httpx.AsyncClient, cfg: OllamaConfig, prompt: str) -
     try:
         resp = await client.post("/api/chat", json=body)
     except httpx.TransportError as exc:
-        raise OllamaUnavailable(f"Ollama: cannot reach {cfg.url}: {exc}") from exc
+        raise OllamaUnavailable(f"Ollama: cannot reach {client.base_url}: {exc}") from exc
     if resp.is_error:
         try:
             msg = resp.json().get("error", resp.status_code)
@@ -119,20 +120,38 @@ async def write_descriptions(
     """Ask for a description per prompt. ``items`` is [(label, prompt)].
 
     Returns ({index: description}, errors). Items that fail keep their
-    generated activity lines in the report; if the server can't be reached
-    at all, the remaining items are skipped.
+    generated activity lines in the report. If a server can't be reached, the
+    remaining items go to the next fallback server; with none left, they are skipped.
     """
     results: dict[int, str] = {}
     errors: list[str] = []
-    async with httpx.AsyncClient(base_url=cfg.url, timeout=cfg.timeout, transport=transport) as client:
-        for i, (label, prompt) in enumerate(items):
-            if progress:
-                progress(i, len(items))
-            try:
-                results[i] = await summarize(client, cfg, prompt)
-            except OllamaUnavailable as exc:
+    failed: set[str] = set()
+    pending = list(range(len(items)))
+    while pending:
+        # A server that stops answering is dropped; with fallbacks, the remaining items go to the next one.
+        try:
+            url = await ollama.server(cfg, cfg.model, transport, skip=failed)
+        except SourceError as exc:
+            errors.append(str(exc))
+            break
+        try:
+            async with httpx.AsyncClient(base_url=url, timeout=cfg.timeout, transport=transport) as client:
+                while pending:
+                    i = pending[0]
+                    label, prompt = items[i]
+                    if progress:
+                        progress(i, len(items))
+                    try:
+                        results[i] = await summarize(client, cfg, prompt)
+                    except OllamaUnavailable:
+                        raise
+                    except SourceError as exc:
+                        errors.append(f"{label}: {exc}")
+                    pending.pop(0)
+        except OllamaUnavailable as exc:
+            ollama.forget(cfg)
+            failed.add(url)
+            if len(failed) >= len(cfg.urls):
                 errors.append(str(exc))
                 break
-            except SourceError as exc:
-                errors.append(f"{label}: {exc}")
     return results, errors

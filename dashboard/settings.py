@@ -114,6 +114,8 @@ SECTIONS = (
     ), help="CVEs come from the open Bugzilla bugs assigned to you. The backport helper never pushes."),
     Section("ollama", "Ollama", OllamaConfig, (
         Setting("url", "Server URL"),
+        Setting("fallback_urls", "Fallback servers", "Comma separated URLs, tried in order when the server above "
+                "can't be reached or doesn't have the model"),
         Setting("model", "Model", "Empty disables AI writing. Test lists the models on the server."),
         Setting("temperature", "Temperature"),
         Setting("timeout", "Timeout (s)", "Per report item"),
@@ -397,22 +399,40 @@ async def test_kernel(values: dict) -> str:
 
 
 async def test_ollama(values: dict) -> str:
+    """Every server (the main one and the fallbacks); fails only when none can be used."""
     cfg = section_config(SECTION["ollama"], values)
+    if len(cfg.urls) == 1:
+        return await test_ollama_server(cfg, cfg.url)
+    lines, usable = [], 0
+    for url in cfg.urls:
+        try:
+            lines.append(f"{url}: {await test_ollama_server(cfg, url)}")
+            usable += 1
+        except TestFailed as exc:
+            lines.append(f"{url}: ✗ {exc}")
+    if not usable:
+        raise TestFailed("no server can be used. " + " | ".join(lines))
+    return " | ".join(lines)
+
+
+async def test_ollama_server(cfg, url: str) -> str:
     try:
-        async with httpx.AsyncClient(base_url=cfg.url, timeout=15) as client:
+        async with httpx.AsyncClient(base_url=url, timeout=15) as client:
             resp = await client.get("/api/tags")
     except httpx.TransportError as exc:
-        raise TestFailed(f"Cannot reach {cfg.url}: {exc}") from exc
+        raise TestFailed(f"Cannot reach {url}: {exc}") from exc
     if resp.is_error:
         raise TestFailed(f"HTTP {resp.status_code}")
     models = sorted(m["name"] for m in resp.json().get("models", []))
     listing = ", ".join(models) or "none"
+    from dashboard.ollama import has_model
+
     for model in dict.fromkeys(m for m in (cfg.model, cfg.backport_model) if m):
-        if model not in models:
+        if not has_model(models, model):
             raise TestFailed(f"Model {model} is not on the server. Available: {listing}")
     message = f"Server OK. Models: {listing}"
     if cfg.assistant_model:
-        async with httpx.AsyncClient(base_url=cfg.url, timeout=15) as client:
+        async with httpx.AsyncClient(base_url=url, timeout=15) as client:
             show = await client.post("/api/show", json={"model": cfg.assistant_model})
         caps = show.json().get("capabilities", []) if show.is_success else []
         if caps and "tools" not in caps:

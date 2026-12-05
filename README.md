@@ -139,9 +139,18 @@ It also gets your **kernel-source history** for the period:
 
 ```toml
 [ollama]
-url = "http://localhost:11434"
+url = "http://ollama.lan:11434"
+fallback_urls = ["http://localhost:11434"]
 model = "qwen3.8:27b"
 ```
+
+**Fallback servers** (`fallback_urls`, Settings → Ollama): each AI task (the
+report, a review or question, a backport adaptation) uses the first server that
+answers and has the model it needs; the choice is kept for five minutes. If a
+server stops answering during a task, the work goes on with the next one: the
+report's remaining items, or the conversation of a review or a backport. The
+Test button in Settings checks every server. Without fallbacks nothing extra
+is probed.
 
 Read the result before sending: the prompt forbids inventing facts, but
 models still do.

@@ -23,6 +23,7 @@ from pathlib import Path
 
 import httpx
 
+from dashboard import ollama
 from dashboard.backport import run
 from dashboard.config import OllamaConfig
 
@@ -822,6 +823,7 @@ class Session:
         self.numbered = 0  # lookups so far, for "[lookup #n]"
         self.seen: dict[str, tuple[int, int]] = {}  # lookup key -> (number, message index)
         self.reads: dict[tuple[str, str], list[tuple[int, int, int, int]]] = {}  # (tree, file) -> ranges
+        self.servers = ollama.Failover(cfg, cfg.assistant_model, transport, log)
 
     @staticmethod
     def _key(name: str, args: dict) -> str:
@@ -858,7 +860,10 @@ class Session:
 
     async def inspect_model(self, client: httpx.AsyncClient) -> None:
         """Context size (0 in the config = the model's maximum) and whether it can think and call tools."""
-        resp = await client.post("/api/show", json={"model": self.cfg.assistant_model})
+        try:
+            resp = await self.servers.post(client, "/api/show", {"model": self.cfg.assistant_model})
+        except httpx.TransportError as exc:
+            raise RuntimeError(f"Ollama: cannot reach {self.servers.url}: {exc}") from exc
         if resp.status_code == 404:
             raise RuntimeError(f"Ollama has no model {self.cfg.assistant_model}; pull it first")
         data = resp.json() if resp.is_success else {}
@@ -896,9 +901,9 @@ class Session:
             "options": {"num_ctx": self.num_ctx, "temperature": self.cfg.temperature},
         }
         try:
-            resp = await client.post("/api/chat", json=body)
+            resp = await self.servers.post(client, "/api/chat", body)
         except httpx.TransportError as exc:
-            raise RuntimeError(f"Ollama: cannot reach {self.cfg.url}: {exc}") from exc
+            raise RuntimeError(f"Ollama: cannot reach {self.servers.url}: {exc}") from exc
         if resp.is_error:
             try:
                 msg = resp.json().get("error", resp.status_code)
@@ -947,13 +952,15 @@ class Session:
         return result
 
     def client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(base_url=self.cfg.url, timeout=self.cfg.backport_timeout, transport=self.transport)
+        return httpx.AsyncClient(base_url=self.servers.url, timeout=self.cfg.backport_timeout,
+                                 transport=self.transport)
 
     async def run(self, first_message: str, check) -> Proposal | str:
         """Talk until the model proposes edits that pass ``check`` (async, returns problems),
         gives up (returns its reason as str), or runs out of attempts."""
         self.messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": first_message}]
         attempts, nudges = 0, 0
+        await self.servers.start()
         async with self.client() as client:
             await self.inspect_model(client)
             self.log(f"    {self.cfg.assistant_model}, context {self.num_ctx} tokens, "
@@ -1022,6 +1029,7 @@ class Session:
                               "to; don't propose edits now."})
         lookup_tools = [t for t in TOOLS if t["function"]["name"] not in FINAL_TOOLS]
         used = 0
+        await self.servers.start()
         async with self.client() as client:
             if not self.num_ctx:
                 await self.inspect_model(client)

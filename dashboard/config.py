@@ -109,6 +109,7 @@ subject = "{first_line}" # the report's header line
 # Let a local model write the item descriptions of the weekly report
 # (ctrl+g in the report screen, or `dashboard report --ai`).
 url = "http://localhost:11434"
+fallback_urls = []       # more servers, tried in order when the one above can't be reached or lacks the model
 model = ""               # e.g. "qwen3.8:27b"; empty disables AI writing
 temperature = 0.2
 timeout = 300            # seconds per item
@@ -232,6 +233,7 @@ class KernelConfig:
 @dataclass
 class OllamaConfig:
     url: str = "http://localhost:11434"
+    fallback_urls: list[str] = field(default_factory=list)  # tried in order when url can't be used
     model: str = ""
     temperature: float = 0.2
     timeout: float = 300
@@ -245,6 +247,11 @@ class OllamaConfig:
     tool_budget: int = 25  # lookups the model may do per attempt
     attempts: int = 3  # tries per patch, each fed the previous failure
     compile_check: bool = True  # build the touched objects before offering the result
+
+    @property
+    def urls(self) -> list[str]:
+        """The server, then the fallbacks (each once)."""
+        return list(dict.fromkeys(u.strip().rstrip("/") for u in [self.url, *self.fallback_urls] if u.strip()))
 
     @property
     def assistant_model(self) -> str:

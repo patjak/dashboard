@@ -16,6 +16,7 @@ from pathlib import Path
 
 import httpx
 
+from dashboard import ollama
 from dashboard.config import OllamaConfig
 from dashboard.sources import kill_tree
 
@@ -189,12 +190,17 @@ class Review:
         self.num_ctx = 0
         self.can_think = True
         self.can_use_tools = True
+        self.servers = ollama.Failover(cfg, cfg.assistant_model, transport, log)
 
     def client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(base_url=self.cfg.url, timeout=self.cfg.backport_timeout, transport=self.transport)
+        return httpx.AsyncClient(base_url=self.servers.url, timeout=self.cfg.backport_timeout,
+                                 transport=self.transport)
 
     async def inspect(self, client: httpx.AsyncClient) -> None:
-        resp = await client.post("/api/show", json={"model": self.cfg.assistant_model})
+        try:
+            resp = await self.servers.post(client, "/api/show", {"model": self.cfg.assistant_model})
+        except httpx.TransportError as exc:
+            raise RuntimeError(f"Ollama: cannot reach {self.servers.url}: {exc}") from exc
         if resp.status_code == 404:
             raise RuntimeError(f"Ollama has no model {self.cfg.assistant_model}; pull it first")
         data = resp.json() if resp.is_success else {}
@@ -213,9 +219,9 @@ class Review:
         if tools:
             body["tools"] = tools
         try:
-            resp = await client.post("/api/chat", json=body)
+            resp = await self.servers.post(client, "/api/chat", body)
         except httpx.TransportError as exc:
-            raise RuntimeError(f"Ollama: cannot reach {self.cfg.url}: {exc}") from exc
+            raise RuntimeError(f"Ollama: cannot reach {self.servers.url}: {exc}") from exc
         if resp.is_error:
             try:
                 msg = resp.json().get("error", resp.status_code)
@@ -226,6 +232,7 @@ class Review:
 
     async def converse(self, budget: int) -> str:
         used = 0
+        await self.servers.start()
         async with self.client() as client:
             if not self.num_ctx:
                 await self.inspect(client)
