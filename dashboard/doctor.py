@@ -195,6 +195,8 @@ def check_tools(config: Config) -> list[Finding]:
         wanted.append((diff_viewer[0], "warn", "side-by-side review (falls back to a built-in view)"))
     if k.gitfix_branches:
         wanted.append(("git-fixes", "warn", "the Git-fixes tab"))
+    if config.github.enabled:
+        wanted.append(("gh", "fail", "the GitHub tab"))
     missing = [(tool, level, use) for tool, level, use in wanted if not shutil.which(tool)]
     if not missing:
         return [Finding("tools", "ok", "all found: " + ", ".join(t for t, _, _ in wanted))]
@@ -230,6 +232,8 @@ async def run_checks(config: Config, full: bool = True) -> list[Finding]:
                      else _none("Bugzilla", "off (no email or API key)"))
         tasks.append(check_service("jira", "Jira", config) if config.jira.enabled
                      else _none("Jira", "off (no token)"))
+    if full and config.github.enabled:
+        tasks.append(check_service("github", "GitHub", config))
     if config.ollama.model:
         tasks.append(check_service("ollama", "Ollama", config))
     if config.mail.enabled:

@@ -19,7 +19,7 @@ from typing import get_origin, get_type_hints
 import httpx
 
 from dashboard.config import (
-    BugzillaConfig, JiraConfig, KernelConfig, MailConfig, ObsConfig, OllamaConfig, ReportConfig,
+    BugzillaConfig, GitHubConfig, JiraConfig, KernelConfig, MailConfig, ObsConfig, OllamaConfig, ReportConfig,
     _bugzillarc_key, _git_user, _oscrc_user,
 )
 
@@ -63,6 +63,13 @@ SECTIONS = (
         Setting("projects", "Extra projects", "Comma-separated; every package in these projects is included"),
         Setting("check_builds", "Check builds", "Show build results per package"),
     ), help="OBS is reached through osc, so osc must already be logged in."),
+    Section("github", "GitHub", GitHubConfig, (
+        Setting("accounts", "Accounts", "Comma separated GitHub logins. Log in to each once with `gh auth login` "
+                "(gh keeps several accounts)."),
+        Setting("notifications", "Notifications", "List your unread notifications in the GitHub tab too"),
+        Setting("report_repos", "Repos in the work report", "Comma separated: owner/name, or owner/* for all of an "
+                "owner's repos. Work elsewhere is only shown in the tab. R on the GitHub tab adds or removes a repo."),
+    ), help="Uses gh's stored logins. Private repositories are left out. Test checks each account's login."),
     Section("kernel", "CVEs", KernelConfig, (
         Setting("repo", "kernel-source checkout", "Where scripts/check-kernel-fix and your origin refs live"),
         Setting("user", "User", "users/<user>/<branch>/for-next. Leave empty to use git user.email."),
@@ -339,6 +346,15 @@ async def test_obs(values: dict) -> str:
     return f"osc works; {user} found on {cfg.apiurl}"
 
 
+async def test_github(values: dict) -> str:
+    from dashboard.sources import SourceError, github
+
+    try:
+        return await github.test(section_config(SECTION["github"], values))
+    except SourceError as exc:
+        raise TestFailed(str(exc)) from None
+
+
 async def test_kernel(values: dict) -> str:
     cfg = section_config(SECTION["kernel"], values)
     repo = cfg.path
@@ -402,6 +418,6 @@ async def test_mail(values: dict) -> str:
     return f"msmtp can send as {frm}: reached {server.rstrip(':')} (no mail was sent)"
 
 
-TESTS = {"bugzilla": test_bugzilla, "jira": test_jira, "obs": test_obs, "kernel": test_kernel,
+TESTS = {"bugzilla": test_bugzilla, "jira": test_jira, "obs": test_obs, "github": test_github, "kernel": test_kernel,
          "ollama": test_ollama, "mail": test_mail}
 

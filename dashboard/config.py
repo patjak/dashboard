@@ -53,6 +53,14 @@ web_url = "https://build.opensuse.org"
 projects = []
 check_builds = true
 
+[github]
+# Through the gh CLI: log in once per account with `gh auth login`.
+accounts = []            # GitHub logins, e.g. ["octocat"]
+notifications = true     # list unread notifications too
+# Repositories whose work goes into the weekly report: "owner/name", or "owner/*"
+# for all of an owner's. Everything else is only shown in the GitHub tab.
+report_repos = []
+
 [kernel]
 # CVE backport tracking in a kernel-source checkout. For each CVE in a bug
 # assigned to me: "pushed" once it is in origin/users/<user>/<branch>/for-next,
@@ -156,6 +164,17 @@ class ObsConfig:
 
 
 @dataclass
+class GitHubConfig:
+    accounts: list[str] = field(default_factory=list)  # GitHub logins, each logged in to gh
+    notifications: bool = True  # list unread notifications in the tab
+    report_repos: list[str] = field(default_factory=list)  # owner/name or owner/*: their work goes into the report
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.accounts)
+
+
+@dataclass
 class KernelConfig:
     repo: str = "~/suse/kernel/kernel-source"
     user: str = ""
@@ -254,6 +273,7 @@ class Config:
     ollama: OllamaConfig = field(default_factory=OllamaConfig)
     kernel: KernelConfig = field(default_factory=KernelConfig)
     mail: MailConfig = field(default_factory=MailConfig)
+    github: GitHubConfig = field(default_factory=GitHubConfig)
     path: Path = CONFIG_PATH
     problems: list[str] = field(default_factory=list)  # what was wrong in the file; defaults were used
 
@@ -356,8 +376,9 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
 
     kernel = _section(data, KernelConfig, "kernel", problems)
     mail = _section(data, MailConfig, "mail", problems)
+    github = _section(data, GitHubConfig, "github", problems)
     if not kernel.user and (kernel.path / ".git").exists():
         kernel.user = _git_user(kernel.path)
 
-    return Config(bugzilla=bz, jira=jira, obs=obs, report=report, ollama=ollama, kernel=kernel, mail=mail,
+    return Config(bugzilla=bz, jira=jira, obs=obs, report=report, ollama=ollama, kernel=kernel, mail=mail, github=github,
                   path=path, problems=problems)

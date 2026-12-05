@@ -21,13 +21,14 @@ from pathlib import Path
 from dashboard import ai
 from dashboard.config import Config
 from dashboard.models import RATINGS, Activity, Item, JournalEntry, parse_time, excerpt
-from dashboard.sources import bugzilla, jira, kernel, obs
+from dashboard.sources import bugzilla, github, jira, kernel, obs
 from dashboard.store import Store
 
 DEFAULT_HEADER = "work report - {name} - {weeks}"
 # Sections in the report, most urgent first.
 SECTION_ORDER = tuple(reversed(RATINGS))
-ACTIVITY_SOURCES = {"bugzilla": bugzilla.activity, "jira": jira.activity, "obs": obs.activity}
+ACTIVITY_SOURCES = {"bugzilla": bugzilla.activity, "jira": jira.activity, "obs": obs.activity,
+                    "github": github.activity}
 
 
 # Periods

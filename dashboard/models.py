@@ -24,7 +24,7 @@ def parse_time(value: str) -> datetime | None:
 class Item:
     """A single tracked thing from a remote source (bug, issue, package, request)."""
 
-    source: str  # "bugzilla", "jira", "obs"
+    source: str  # "bugzilla", "jira", "obs", "github"
     id: str
     title: str
     status: str = ""

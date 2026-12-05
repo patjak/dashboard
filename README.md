@@ -261,6 +261,36 @@ gitfix_hours = 24
 gitfix_fetch = true
 ```
 
+## GitHub
+
+The GitHub tab (`9`) works through the `gh` CLI, with one stored login per
+account. Add your accounts in Settings (`S` → GitHub, comma separated) and log in
+to each once with `gh auth login` (gh keeps several accounts side by side).
+Private repositories are left out everywhere.
+
+- **Listed:** open issues and pull requests that involve an account (author,
+  assignee, mentioned, commented) or ask for its review, and unread
+  notifications (switch them off with `notifications = false`).
+- **Attention `!`:** a review requested from you; your PR with failing checks or
+  changes requested; an unread notification that mentions you, assigns you,
+  asks for a review, or reports CI.
+- **Work report:** only repositories in `report_repos` (`owner/name`, or
+  `owner/*` for all of an owner's) go into it. `R` on a row adds its repo or
+  takes it out again; the details pane says whether it's included. From
+  those repos the report gets your comments, reviews, issues and pull requests
+  opened/closed/merged, releases, and commits per repo (with their headlines).
+  Comments go to the AI in full, as for Bugzilla and Jira.
+
+Activity comes from GitHub's event list, which holds your last 300 events (at
+most 90 days), so reports far back may miss some.
+
+```toml
+[github]
+accounts = ["octocat"]
+notifications = true
+report_repos = ["octocat/dashboard", "SUSE/*"]
+```
+
 ## Backporting
 
 `b` (on a CVE row it is pre-filled from `check-kernel-fix`) or
@@ -454,7 +484,7 @@ so the dashboard shows data immediately and works offline.
 
 | Key   | Action                                   |
 |-------|------------------------------------------|
-| 1–7   | switch tab                               |
+| 1–9   | switch tab                               |
 | r     | refresh all sources                      |
 | o / y | open in browser / copy URL               |
 | p     | pin / unpin (pinned rows go to Overview) |
@@ -466,6 +496,7 @@ so the dashboard shows data immediately and works offline.
 | c     | check CVEs now (fetch + check-kernel-fix) |
 | b     | backport (pre-filled on a CVE row)       |
 | h     | mark a CVE as handled (CVEs tab)         |
+| R     | GitHub tab: the row's repo in or out of the work report |
 | ctrl+e | mail the report (report screen)         |
 | S     | settings                                 |
 | D     | doctor: check the setup                  |

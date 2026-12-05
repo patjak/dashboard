@@ -18,14 +18,14 @@ from textual.containers import VerticalScroll
 from textual.content import Content
 from textual.widgets import DataTable, Footer, Header, Input, Static, TabbedContent, TabPane
 
-from dashboard import askpass, backport, doctor, legacy, locks, logs, mail, report
+from dashboard import askpass, backport, doctor, legacy, locks, logs, mail, report, settings
 from dashboard.config import CONFIG_PATH, DATA_DIR, Config, load_config
 from dashboard.models import TOPIC_STATUSES, Item, JournalEntry, Topic, report_label
 from dashboard.screens import (
     BackportDialog, BackportScreen, ConfirmScreen, JournalScreen, NoteScreen, PasswordScreen, PeriodScreen,
     ReportScreen, ScreenUi, SettingsScreen, TopicScreen, ViewScreen,
 )
-from dashboard.sources import SourceError, bugzilla, gitfixes, jira, kernel, obs
+from dashboard.sources import SourceError, bugzilla, github, gitfixes, jira, kernel, obs
 from dashboard.store import Store
 from dashboard.widgets import JobBar
 
@@ -33,7 +33,9 @@ SOURCES = {
     "bugzilla": ("Bugzilla", bugzilla.fetch),
     "jira": ("Jira", jira.fetch),
     "obs": ("OBS", obs.fetch),
+    "github": ("GitHub", github.fetch),
 }
+LATE_TABS = ("github",)  # sources whose tab comes after the kernel tabs (keeps 1-8 as they were)
 AUTO_REFRESH_SECONDS = 15 * 60
 # The CVE check fetches kernel-source and is heavier, so it follows Bugzilla
 # refreshes at most this often (or on demand with "c").
@@ -46,6 +48,7 @@ DISABLED_HINTS = {
     "bugzilla": "Press S and set your email and API key (or keep the key in ~/.bugzillarc).",
     "jira": "Press S and set a Jira personal access token (or export JIRA_TOKEN).",
     "obs": "Press S and set your OBS user, or configure osc.",
+    "github": "Press S, GitHub, and add your GitHub account(s); log in to each once with `gh auth login`.",
 }
 
 
@@ -70,7 +73,8 @@ def truncate(text: str, width: int = TITLE_WIDTH) -> str:
 
 # Actions that belong to one tab; their keys are hidden and dead elsewhere.
 TAB_ACTIONS = {"mark_handled": "cves", "check_gitfixes": "gitfixes", "select_fix": "gitfixes",
-               "hide_fix": "gitfixes", "filter_fixes": "gitfixes", "next_category": "gitfixes"}
+               "hide_fix": "gitfixes", "filter_fixes": "gitfixes", "next_category": "gitfixes",
+               "toggle_report_repo": "github"}
 
 
 class FilterInput(Input):
@@ -140,6 +144,7 @@ class Dashboard(App):
         Binding("slash", "filter_fixes", "Filter"),
         Binding("g", "next_category(1)", "Next category"),
         Binding("G", "next_category(-1)", "Previous category", show=False),
+        Binding("R", "toggle_report_repo", "In report?"),
         Binding("S", "settings", "Settings"),
         Binding("D", "doctor", "Doctor"),
         Binding("1", "tab('overview')", "Overview", show=False),
@@ -150,6 +155,7 @@ class Dashboard(App):
         Binding("6", "tab('topics')", "Topics", show=False),
         Binding("7", "tab('journal')", "Journal", show=False),
         Binding("8", "tab('gitfixes')", "Git-fixes", show=False),
+        Binding("9", "tab('github')", "GitHub", show=False),
     ]
     MAIN_ACTIONS = {b.action.split("(")[0] for b in BINDINGS}
 
@@ -185,6 +191,8 @@ class Dashboard(App):
             with TabPane("Overview", id="overview"):
                 yield DataTable(id="table-overview")
             for name, (label, _) in SOURCES.items():
+                if name in LATE_TABS:
+                    continue
                 with TabPane(label, id=name):
                     yield DataTable(id=f"table-{name}")
             with TabPane("CVEs", id="cves"):
@@ -199,6 +207,9 @@ class Dashboard(App):
                 yield Static(id="gitfix-categories")
                 yield Static(id="gitfix-status", markup=False)  # shown while a check runs
                 yield CommitTable(id="table-gitfixes")
+            for name in LATE_TABS:
+                with TabPane(SOURCES[name][0], id=name):
+                    yield DataTable(id=f"table-{name}")
         with VerticalScroll(id="detail"):
             yield Static(id="detail-text")
         yield JobBar(id="jobs")
@@ -234,7 +245,7 @@ class Dashboard(App):
             table.zebra_stripes = True
         self.table("overview").add_columns(" ", "Source", "ID", "Status", "Deadline", "Title", "Updated")
         for name in SOURCES:
-            self.table(name).add_columns(" ", "ID", "Pri", "Status", "Title", "Updated")
+            self.table(name).add_columns(" ", "ID", "Type" if name == "github" else "Pri", "Status", "Title", "Updated")
         self.table("cves").add_columns(" ", "CVE", "Bug", "CVSS", "Deadline", "Branches", "Title")
         self.table("topics").add_columns(" ", "#", "Status", "Title", "Updated")
         self.table("journal").add_columns("When", "Rating", "Item", "Text")
@@ -375,7 +386,11 @@ class Dashboard(App):
     async def refresh_source(self, name: str) -> None:
         label, fetch = SOURCES[name]
         try:
-            items = await fetch(self.source_config(name))
+            try:
+                items = await fetch(self.source_config(name))
+            except github.PartialResult as exc:  # some GitHub accounts failed: show the others
+                items = exc.items
+                self.notify(str(exc), title=label, severity="warning", timeout=15)
         except SourceError as exc:
             self.state[name] = "error"
             if name == "obs" and obs.NEEDS_PASSWORD in str(exc) and self.askpass:
@@ -1011,6 +1026,12 @@ class Dashboard(App):
             if note.strip():
                 text.append("\n\n✎ Note:\n", style="cyan")
                 text.append(note)
+        if isinstance(selected, Item) and selected.source == "github" and selected.extra.get("repo"):
+            repo = selected.extra["repo"]
+            if github.in_report(self.config.github, repo):
+                text.append(f"\n\nWork report: {repo} is included.", style="green")
+            else:
+                text.append(f"\n\nWork report: {repo} is left out (R adds it).", style="dim")
         if tab == "cves" and (problems := self.cve_problem_text()):
             text = problems + text
         widget.update(text)
@@ -1119,6 +1140,29 @@ class Dashboard(App):
                 self.notify("Logged")
 
         self.push_screen(JournalScreen(truncate(heading, 90)), save)
+
+    def action_toggle_report_repo(self) -> None:
+        """Add the selected row's repository to the work report's repos, or take it out."""
+        item = self.selected()
+        if not isinstance(item, Item) or not item.extra.get("repo"):
+            return
+        repo, cfg = item.extra["repo"], self.config.github
+        if github.in_report(cfg, repo) and not github.listed_exactly(cfg, repo):
+            self.notify(f"{repo} is in the report through a pattern in report_repos ({', '.join(cfg.report_repos)}); "
+                        "change it in Settings (S), GitHub.", severity="warning")
+            return
+        values = settings.form_values(self.config.path)
+        repos = [r for r in values["github"]["report_repos"] if r.strip().lower() != repo.lower()]
+        added = len(repos) == len(values["github"]["report_repos"])
+        values["github"]["report_repos"] = repos + [repo] if added else repos
+        try:
+            settings.save(self.config.path, values)
+        except (OSError, ValueError) as exc:
+            self.notify(f"Couldn't save {self.config.path}: {exc}", severity="error")
+            return
+        self.config = load_config(self.config.path)
+        self.notify(f"{repo}: its work {'goes into' if added else 'is left out of'} the weekly report")
+        self.update_detail()
 
     def action_report(self) -> None:
         self.open_report(report.parse_period("last"))
