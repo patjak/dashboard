@@ -383,3 +383,42 @@ def test_enter_and_double_click_view_the_commit(monkeypatch, tmp_path):
             assert viewed == [first, second]
 
     asyncio.run(run())
+
+
+def test_cve_commits_are_tried_too(world):
+    from dashboard.sources import kernel
+
+    cfg, store, shas, ks, log = (world[k] for k in ("cfg", "store", "shas", "ks", "log"))
+    script = ks / "scripts/check-kernel-fix"  # untracked: the checkout still counts as clean
+    script.write_text(
+        "#!/bin/sh\ncase $1 in\n"
+        f"CVE-2026-1) echo 'SL-16.1: MANUAL: backport {shas[0][:12]} (Fixes: v6.12)';;\n"
+        f"CVE-2026-2) echo 'SL-16.1: MANUAL: might need backport of {shas[1]} (Fixes: v6.12)';;\n"
+        "CVE-2026-3) echo 'SL-16.1: MANUAL: backport 0123456789ab (Fixes: v6.12)';;\n"
+        "esac\necho 'ACTION NEEDED!'\n")
+    script.chmod(0o755)
+    cves = {f"CVE-2026-{n}": {"bug": str(n), "title": f"CVE-2026-{n}: kernel: {n}"} for n in (1, 2, 3)}
+
+    def applies():
+        return {r["cve"]: r["applies"] for r in store.cve_branches()}
+
+    assert asyncio.run(kernel.update(cfg, store, cves)) == []
+    assert applies() == {"CVE-2026-1": "clean", "CVE-2026-2": "conflicts", "CVE-2026-3": ""}  # 3: not upstream
+    assert len(log.read_text().splitlines()) == 2
+    items = {i.id: i for i in kernel.cve_items(store, "https://bz")}
+    assert items["CVE-2026-1"].extra["applies"] == {"SL-16.1": "clean"}
+    assert f"SL-16.1: needed, {shas[0][:12]} applies cleanly" in items["CVE-2026-1"].detail
+    assert not (Path(cfg.scratch_dir) / "cves").exists() and len(git(ks, "worktree", "list").splitlines()) == 1
+
+    # Kept: the next check doesn't try them again, even after the branch moved, for a while.
+    commit_patch(world["origin"], "new.patch", "9" * 40)
+    assert asyncio.run(kernel.update(cfg, store, cves, force=True)) == []
+    assert applies()["CVE-2026-1"] == "clean" and len(log.read_text().splitlines()) == 2
+    store.db.execute("UPDATE cve_branches SET applies_at = '2026-01-01T00:00:00+00:00'")
+    asyncio.run(kernel.update(cfg, store, cves))
+    assert len(log.read_text().splitlines()) == 4
+    # Not with uncommitted changes in kernel-source: nothing is tried, the old results stay.
+    store.db.execute("UPDATE cve_branches SET applies_at = '2026-01-01T00:00:00+00:00', applies_base = ''")
+    (ks / "blacklist.conf").write_text("# being edited\n")
+    asyncio.run(kernel.update(cfg, store, cves))
+    assert len(log.read_text().splitlines()) == 4 and applies()["CVE-2026-2"] == "conflicts"

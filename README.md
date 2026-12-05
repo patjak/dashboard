@@ -163,6 +163,14 @@ branches are never touched. `check-kernel-fix` takes 10–20 s per CVE, so its
 result is cached for `refresh_hours`. The check runs after a Bugzilla refresh
 at most hourly. `c` checks now and re-runs the script.
 
+**Does it apply?** Each branch that still needs the fix also shows whether the
+upstream commit from `check-kernel-fix` applies there, e.g. `SL-16.1 needed
+(conflicts)`: `clean`, `conflicts` or `breaks`, the same test as on the
+Git-fixes tab (below). It's tried during the CVE check, only when your
+kernel-source checkout has no uncommitted changes. A result is kept while the
+branch doesn't move, and for `refresh_hours` after it does. Nothing is shown
+when the commit isn't in your upstream clone yet.
+
 **Deadline:** the CVE bug's Bugzilla deadline is shown in its own column,
 e.g. `2026-12-01 in 3d`, and your CVEs are sorted by it, soonest first.
 

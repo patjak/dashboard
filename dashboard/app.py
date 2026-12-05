@@ -776,6 +776,8 @@ class Dashboard(App):
                 if i:
                     branches.append("  ")
                 branches.append(f"{branch} {state}", style=kernel.STATE_STYLES.get(state, ""))
+                if applies := item.extra["applies"].get(branch):
+                    branches.append(f" ({applies})", style=kernel.APPLIES_STYLES[applies])
             if not item.extra["branches"]:
                 branches.append(item.status, style="dim")
             owner = item.extra["owner"]

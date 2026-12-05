@@ -1,0 +1,101 @@
+"""Does an upstream commit apply to a kernel-source branch? (git-fixes and CVEs)
+
+Each commit is tried alone, at its sorted place in the branch's full series, in a temporary worktree
+in the scratch directory: one ``sequence-patch --rapid`` per branch, then a ``rapidquilt --dry-run``
+per commit. rapidquilt's dry run of a whole series takes a fraction of a second and agrees with
+sequence-patch, which is what backporting uses.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import shutil
+from pathlib import Path
+
+from dashboard.backport import scratch_root
+from dashboard.config import KernelConfig
+from dashboard.sources import SourceError
+from dashboard.sources.kernel import APPLIES, APPLIES_STYLES, error_text, run, run_full  # noqa: F401
+
+TIMEOUT = 600
+
+
+def available() -> bool:
+    return bool(shutil.which("rapidquilt"))
+
+
+async def clean_checkout(cfg: KernelConfig) -> bool:
+    """No uncommitted changes to tracked files in the kernel-source checkout."""
+    return not (await run(cfg, "git", "status", "--porcelain", "--untracked-files=no")).strip()
+
+
+async def try_commits(cfg: KernelConfig, base: str, shas: list[str], scratch: str = "applytest",
+                      progress=lambda done: None) -> dict[str, str]:
+    """{sha: "clean" | "conflicts" | "breaks" | ""} for upstream ``shas`` on kernel-source commit ``base``."""
+    linux = str(cfg.linux_path)
+    top = scratch_root(cfg) / scratch
+    tree, out_dir = top / "kernel-source", top / "tree"
+    results = dict.fromkeys(shas, "")
+
+    async def clean_up() -> None:
+        await run(cfg, "git", "worktree", "remove", "--force", str(tree), check=False)
+        await asyncio.to_thread(shutil.rmtree, top, ignore_errors=True)
+
+    async def must(what: str, *args: str) -> str:
+        code, out, err = await run_full(cfg, *args, timeout=TIMEOUT)
+        if code != 0:
+            raise SourceError(f"{what}: {error_text((err or out)[-600:]) or f'exit {code}'}")
+        return out
+
+    in_tree = ("env", "-C", str(tree), f"LINUX_GIT={linux}")
+    await clean_up()  # left over from a run that was killed
+    try:
+        top.mkdir(parents=True)
+        await must("git worktree", "git", "worktree", "add", "--quiet", "--force", "--detach", str(tree), base)
+        # The series as it is: creates the vanilla tree and the list of patches that apply to it.
+        out = await must("the series doesn't apply as it is", *in_tree, "./scripts/sequence-patch", "--rapid",
+                         f"--dir={out_dir}")
+        expanded = re.search(r"^\[ Tree: (\S+) \]", out, re.M)
+        vanilla = next(out_dir.glob("linux-*.orig"), None)
+        if not expanded or not vanilla:
+            raise SourceError("sequence-patch made no tree")
+        series = [p for p in (Path(expanded.group(1)) / "series").read_text().split("\n") if p]
+        await asyncio.to_thread(shutil.rmtree, expanded.group(1), ignore_errors=True)
+
+        # Written by git and kept as bytes: some kernel files aren't UTF-8.
+        diffs = top / "diffs"
+        await must("git log", "git", "-C", linux, "log", "--no-walk=unsorted", "--no-renames", "--binary", "-p",
+                   "--format=%x01%H%x00%s", f"--output={diffs}", *shas)
+        names = {}
+        for m in re.finditer(rb"^\x01([0-9a-f]{40})\x00([^\n]*)\n(.*?)(?=^\x01[0-9a-f]{40}\x00|\Z)",
+                             diffs.read_bytes(), re.M | re.S):
+            sha = m.group(1).decode()
+            names[sha] = f"patches.suse/git-fix-{sha}.patch"
+            # series_insert sorts by Git-commit; the mainline tag only has to be there.
+            (tree / names[sha]).write_bytes(
+                b"From: x <x@x>\nSubject: %s\nGit-commit: %s\nPatch-mainline: v6.13\nReferences: git-fixes\n\n---\n%s"
+                % (m.group(2), m.group(1), m.group(3)))
+        await must("series_insert", *in_tree, "./scripts/git_sort/series_insert", *names.values())
+        position = {p: n for n, p in enumerate(series)}
+        ours, place, after = set(names.values()), {}, len(series)
+        for name in reversed(re.findall(r"^\s*(?:[+-]\S+\s+)*(patches\.\S+)", (tree / "series.conf").read_text(), re.M)):
+            if name in ours:
+                place[name] = after
+            else:
+                after = position.get(name, after)
+
+        for n, sha in enumerate(shas):
+            progress(n)
+            name = names.get(sha)
+            if name not in place:
+                continue
+            at = place[name]
+            (vanilla / "series").write_text("\n".join([*series[:at], name, *series[at:]]) + "\n")
+            code, out, err = await run_full(cfg, "rapidquilt", "push", "--all", "--dry-run", "--quiet", "--color", "never",
+                                            "--directory", str(vanilla), "--patch-directory", str(tree), timeout=TIMEOUT)
+            failed = re.findall(r"^Patch (\S+) FAILED", out + "\n" + err, re.M)
+            results[sha] = "clean" if code == 0 else "conflicts" if name in failed else "breaks" if failed else ""
+    finally:
+        await clean_up()
+    return results

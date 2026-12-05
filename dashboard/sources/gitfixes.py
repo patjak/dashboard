@@ -11,7 +11,6 @@ for-next, merged) is worked out from git each time, see ``branch_states``.
 
 from __future__ import annotations
 
-import asyncio
 import csv
 import re
 import shutil
@@ -20,10 +19,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from dashboard.backport import scratch_root
 from dashboard.config import KernelConfig
 from dashboard.models import Item
-from dashboard.sources import SourceError
+from dashboard.sources import SourceError, applytest
 from dashboard.sources.kernel import error_text, fetch_origin, parse_check, run, run_full, stale
 
 UPSTREAM = "origin/master"
@@ -34,10 +32,7 @@ STABLE_RE = re.compile(r"^cc:.*\bstable@(vger\.)?kernel\.org", re.I | re.M)
 # Lines a backport or blacklist entry adds: "Git-commit: <sha>" in a patch, "<sha> # why" in blacklist.conf
 HANDLED_RE = re.compile(r"^\+(?:(?:Git-commit|Alt-commit|No-fix):\s*)?([0-9a-f]{40})\b", re.I | re.M)
 STATE_STYLES = {"needed": "", "local": "yellow", "pushed": "cyan"}
-# Does the fix apply to the branch, at its sorted place in series.conf? "" = not checked.
-APPLIES = {"clean": "applies cleanly", "conflicts": "doesn't apply as it is",
-           "breaks": "applies, but a later patch in the series then fails", "": "not checked"}
-APPLIES_STYLES = {"clean": "green", "conflicts": "red", "breaks": "yellow", "": "dim"}
+APPLIES, APPLIES_STYLES = applytest.APPLIES, applytest.APPLIES_STYLES
 
 
 def unavailable(cfg: KernelConfig) -> str:
@@ -144,81 +139,12 @@ async def branch_fixes(cfg: KernelConfig, branch: str, email: str) -> list[Item]
 
 # Do they apply?
 
-async def clean_checkout(cfg: KernelConfig) -> bool:
-    """No uncommitted changes to tracked files in the kernel-source checkout."""
-    return not (await run(cfg, "git", "status", "--porcelain", "--untracked-files=no")).strip()
-
-
 async def check_applies(cfg: KernelConfig, fixes: list[Item], progress=lambda done: None) -> None:
-    """Set extra["applies"] of one branch's fixes: each is tried alone, at its sorted place in the full series.
-
-    Works in a temporary worktree of the branch in the scratch directory. rapidquilt's dry run of a whole
-    series takes a fraction of a second and agrees with sequence-patch, which is what backporting uses.
-    """
-    base, linux = fixes[0].extra["base"], str(cfg.linux_path)
-    top = scratch_root(cfg) / "gitfixes"
-    tree, out_dir = top / "kernel-source", top / "tree"
-
-    async def clean_up() -> None:
-        await run(cfg, "git", "worktree", "remove", "--force", str(tree), check=False)
-        await asyncio.to_thread(shutil.rmtree, top, ignore_errors=True)
-
-    async def must(what: str, *args: str) -> str:
-        code, out, err = await run_full(cfg, *args, timeout=TIMEOUT)
-        if code != 0:
-            raise SourceError(f"{what}: {error_text((err or out)[-600:]) or f'exit {code}'}")
-        return out
-
-    in_tree = ("env", "-C", str(tree), f"LINUX_GIT={linux}")
-    await clean_up()  # left over from a run that was killed
-    try:
-        top.mkdir(parents=True)
-        await must("git worktree", "git", "worktree", "add", "--quiet", "--force", "--detach", str(tree), base)
-        # The series as it is: creates the vanilla tree and the list of patches that apply to it.
-        out = await must("the series doesn't apply as it is", *in_tree, "./scripts/sequence-patch", "--rapid",
-                         f"--dir={out_dir}")
-        expanded = re.search(r"^\[ Tree: (\S+) \]", out, re.M)
-        vanilla = next(out_dir.glob("linux-*.orig"), None)
-        if not expanded or not vanilla:
-            raise SourceError("sequence-patch made no tree")
-        series = [p for p in (Path(expanded.group(1)) / "series").read_text().split("\n") if p]
-        await asyncio.to_thread(shutil.rmtree, expanded.group(1), ignore_errors=True)
-
-        # Written by git and kept as bytes: some kernel files aren't UTF-8.
-        diffs = top / "diffs"
-        await must("git log", "git", "-C", linux, "log", "--no-walk=unsorted", "--no-renames", "--binary", "-p",
-                   "--format=%x01%H%x00%s", f"--output={diffs}", *(i.extra["sha"] for i in fixes))
-        names = {}
-        for m in re.finditer(rb"^\x01([0-9a-f]{40})\x00([^\n]*)\n(.*?)(?=^\x01[0-9a-f]{40}\x00|\Z)",
-                             diffs.read_bytes(), re.M | re.S):
-            sha = m.group(1).decode()
-            names[sha] = f"patches.suse/git-fix-{sha}.patch"
-            # series_insert sorts by Git-commit; the mainline tag only has to be there.
-            (tree / names[sha]).write_bytes(
-                b"From: x <x@x>\nSubject: %s\nGit-commit: %s\nPatch-mainline: v6.13\nReferences: git-fixes\n\n---\n%s"
-                % (m.group(2), m.group(1), m.group(3)))
-        await must("series_insert", *in_tree, "./scripts/git_sort/series_insert", *names.values())
-        position = {p: n for n, p in enumerate(series)}
-        ours, place, after = set(names.values()), {}, len(series)
-        for name in reversed(re.findall(r"^\s*(?:[+-]\S+\s+)*(patches\.\S+)", (tree / "series.conf").read_text(), re.M)):
-            if name in ours:
-                place[name] = after
-            else:
-                after = position.get(name, after)
-
-        for n, fix in enumerate(fixes):
-            progress(n)
-            name = names.get(fix.extra["sha"])
-            if name not in place:
-                continue
-            at = place[name]
-            (vanilla / "series").write_text("\n".join([*series[:at], name, *series[at:]]) + "\n")
-            code, out, err = await run_full(cfg, "rapidquilt", "push", "--all", "--dry-run", "--quiet", "--color", "never",
-                                            "--directory", str(vanilla), "--patch-directory", str(tree), timeout=TIMEOUT)
-            failed = re.findall(r"^Patch (\S+) FAILED", out + "\n" + err, re.M)
-            fix.extra["applies"] = "clean" if code == 0 else "conflicts" if name in failed else "breaks" if failed else ""
-    finally:
-        await clean_up()
+    """Set extra["applies"] of one branch's fixes (see applytest)."""
+    results = await applytest.try_commits(cfg, fixes[0].extra["base"], [f.extra["sha"] for f in fixes], "gitfixes",
+                                          progress)
+    for fix in fixes:
+        fix.extra["applies"] = results[fix.extra["sha"]]
 
 
 async def check(cfg: KernelConfig, store, progress=None) -> list[str]:
@@ -240,7 +166,7 @@ async def check(cfg: KernelConfig, store, progress=None) -> list[str]:
     email = (await run(cfg, "git", "config", "user.email")).strip()
     if not email:
         return errors + ["No git user.email in kernel-source, so it's unknown which fixes are yours."]
-    try_them = bool(shutil.which("rapidquilt")) and await clean_checkout(cfg)
+    try_them = applytest.available() and await applytest.clean_checkout(cfg)
     for i, branch in enumerate(cfg.gitfix_branches, 1):
         name = f"{branch} ({i} of {len(cfg.gitfix_branches)})"
         say(f"{name}…", i)

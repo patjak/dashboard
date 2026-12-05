@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS cve_branches (
     state     TEXT NOT NULL,              -- needed, maybe, pushed, merged
     pushed_at TEXT NOT NULL DEFAULT '',
     merged_at TEXT NOT NULL DEFAULT '',
+    applies   TEXT NOT NULL DEFAULT '',   -- the upstream commit applies: clean, conflicts, breaks ('' unknown)
+    applies_commit TEXT NOT NULL DEFAULT '',  -- ... that commit
+    applies_base   TEXT NOT NULL DEFAULT '',  -- ... on this commit of origin/<branch>
+    applies_at     TEXT NOT NULL DEFAULT '',  -- ... tried then
     PRIMARY KEY (cve, branch)
 );
 -- Weekly reports mailed (dashboard.mail).
@@ -111,6 +115,8 @@ class Store:
         self.db.executescript(SCHEMA)
         self._add_columns("cves", {"mine": "INTEGER NOT NULL DEFAULT 1", "released_at": "TEXT NOT NULL DEFAULT ''",
                                    "handled_at": "TEXT NOT NULL DEFAULT ''", "deadline": "TEXT NOT NULL DEFAULT ''"})
+        self._add_columns("cve_branches", dict.fromkeys(("applies", "applies_commit", "applies_base", "applies_at"),
+                                                         "TEXT NOT NULL DEFAULT ''"))
 
     def _add_columns(self, table: str, columns: dict[str, str]) -> None:
         """Columns newer versions added to an existing database."""
@@ -351,8 +357,10 @@ class Store:
         with self.db:
             self.db.execute("DELETE FROM cve_branches WHERE cve = ?", (cve,))
             self.db.executemany(
-                "INSERT INTO cve_branches (cve, branch, state, pushed_at, merged_at) VALUES (?, ?, ?, ?, ?)",
-                [(cve, b["branch"], b["state"], b.get("pushed_at", ""), b.get("merged_at", "")) for b in branches],
+                "INSERT INTO cve_branches (cve, branch, state, pushed_at, merged_at, applies, applies_commit, "
+                "applies_base, applies_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(cve, b["branch"], b["state"], b.get("pushed_at", ""), b.get("merged_at", ""), b.get("applies", ""),
+                  b.get("applies_commit", ""), b.get("applies_base", ""), b.get("applies_at", "")) for b in branches],
             )
 
     def cve_activities(self, start: str, end: str) -> list[Activity]:

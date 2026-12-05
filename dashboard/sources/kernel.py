@@ -258,6 +258,11 @@ async def merged_date(cfg: KernelConfig, commit: str, branch_ref: str) -> str:
 # Putting it together
 
 STATE_ORDER = ("needed", "maybe", "pushed", "merged")
+# Does the upstream commit apply to the branch? (dashboard.sources.applytest; "" = not tried)
+APPLIES = {"clean": "applies cleanly", "conflicts": "doesn't apply as it is",
+           "breaks": "applies, but a later patch in the series then fails", "": "not checked"}
+APPLIES_STYLES = {"clean": "green", "conflicts": "red", "breaks": "yellow", "": "dim"}
+APPLY_FIELDS = ("applies", "applies_commit", "applies_base", "applies_at")
 
 
 def stale(checked_at: str, hours: float) -> bool:
@@ -334,6 +339,7 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
         candidates[cve] |= set(check.needed) | check.pending
         candidates[cve] |= {row["branch"] for row in store.cve_branches(cve)}
 
+    all_rows: dict[str, list[dict]] = {}
     origin_refs = sorted({f"origin/{b}" for bs in candidates.values() for b in bs})
     existing = await existing_refs(cfg, origin_refs)
     in_origin = await refs_with_cves(cfg, sorted(existing), set(cves))
@@ -347,7 +353,8 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
             fn_ref = for_next.get(branch)
             pushed = fn_ref is not None and cve in in_for_next.get(fn_ref, set())
             merged = cve in in_origin.get(f"origin/{branch}", set())
-            row = {"branch": branch, "pushed_at": prev.get("pushed_at", ""), "merged_at": prev.get("merged_at", "")}
+            row = {"branch": branch, "pushed_at": prev.get("pushed_at", ""), "merged_at": prev.get("merged_at", ""),
+                   **{k: prev.get(k, "") for k in APPLY_FIELDS}}
             if pushed and not row["pushed_at"]:
                 commit, _, date = (await pushed_date(cfg, cve, fn_ref)).partition(" ")
                 row["pushed_at"] = utc(date) if date else now()
@@ -367,7 +374,68 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
                 continue  # no longer relevant (e.g. the push was dropped)
             row.pop("_commit", None)
             rows.append(row)
+        all_rows[cve] = rows
+    try:
+        errors += await test_applies(cfg, all_rows, checks, say)
+    except (SourceError, OSError) as exc:
+        errors.append(f"couldn't check whether the CVEs' commits apply: {exc}")
+    for cve, rows in all_rows.items():
         store.set_cve_branches(cve, rows)
+    return errors
+
+
+async def test_applies(cfg: KernelConfig, all_rows: dict[str, list[dict]], checks: dict[str, CheckResult],
+                       say=lambda text: None) -> list[str]:
+    """Try each CVE's upstream commit on the branches that still need it; the results go into the rows.
+
+    Like the git-fixes check (dashboard.sources.applytest): only with rapidquilt, an upstream clone and a
+    kernel-source checkout without uncommitted changes. A result is kept while the commit is the same and
+    the branch hasn't moved, and after it moved for refresh_hours. Returns errors.
+    """
+    from dashboard.sources import applytest  # it imports this module
+
+    linux = cfg.linux_path
+    if not applytest.available() or not linux.name or not (linux / ".git").exists():
+        return []
+    wanted: dict[str, dict[str, list[dict]]] = {}  # branch -> {commit as check-kernel-fix wrote it: rows}
+    for cve, rows in all_rows.items():
+        commits = checks.get(cve, CheckResult()).commits
+        for row in rows:
+            if row["state"] in ("needed", "maybe") and commits.get(row["branch"]):
+                wanted.setdefault(row["branch"], {}).setdefault(commits[row["branch"]], []).append(row)
+    if not wanted or not await applytest.clean_checkout(cfg):
+        return []
+
+    async def resolve(*args: str) -> str:
+        return (await run(cfg, "git", *args, "rev-parse", "--verify", "--quiet", check=False)).strip()
+
+    todo: dict[str, tuple[str, dict[str, list[dict]]]] = {}  # branch -> (base, {full sha: rows})
+    for branch, by_commit in sorted(wanted.items()):
+        base = (await run(cfg, "git", "rev-parse", "--verify", "--quiet", f"origin/{branch}^{{commit}}",
+                          check=False)).strip()
+        if not base:
+            continue
+        for short, rows in by_commit.items():
+            sha = (await run(cfg, "git", "-C", str(linux), "rev-parse", "--verify", "--quiet", f"{short}^{{commit}}",
+                             check=False)).strip()
+            if not sha:
+                continue  # not in the upstream clone (yet)
+            for row in rows:
+                if row["applies_commit"] == sha and (row["applies_base"] == base or not stale(row["applies_at"],
+                                                                                              cfg.refresh_hours)):
+                    continue
+                todo.setdefault(branch, (base, {}))[1].setdefault(sha, []).append(row)
+    errors = []
+    for i, (branch, (base, by_sha)) in enumerate(todo.items(), 1):
+        say(f"does it apply? {branch} ({i} of {len(todo)})…")
+        try:
+            results = await applytest.try_commits(cfg, base, list(by_sha), "cves")
+        except SourceError as exc:
+            errors.append(f"couldn't check whether the CVEs' commits apply to {branch}: {exc}")
+            results = {}
+        for sha, rows in by_sha.items():
+            for row in rows:  # also a failure: not retried until the branch moves
+                row.update(applies=results.get(sha, ""), applies_commit=sha, applies_base=base, applies_at=now())
     return errors
 
 
@@ -485,6 +553,11 @@ def deadline_info(deadline: str, done: bool, today: date | None = None) -> dict:
     return {"text": f"{due:%Y-%m-%d} {when}" if not done else f"{due:%Y-%m-%d}", "state": state, "days": days}
 
 
+def applies_of(row: dict) -> str:
+    """Whether the commit applies to a branch that still needs it ("" when unknown or no longer needed)."""
+    return row.get("applies", "") if row["state"] in ("needed", "maybe") else ""
+
+
 def cve_items(store, bug_url: str, today: date | None = None) -> list[Item]:
     """Items for the CVEs tab: every CVE that was ever mine; mine first, soonest deadline first."""
     def order(row: dict) -> tuple:
@@ -503,7 +576,9 @@ def cve_items(store, bug_url: str, today: date | None = None) -> list[Item]:
                 dates.append(f"merged {_day(b['merged_at'])}")
             if b["pushed_at"]:
                 dates.append(f"pushed {_day(b['pushed_at'])}")
-            lines.append(f"{b['branch']}: {b['state']}" + (f" ({', '.join(dates)})" if dates else ""))
+            applies = applies_of(b)
+            lines.append(f"{b['branch']}: {b['state']}" + (f" ({', '.join(dates)})" if dates else "")
+                         + (f", {b['applies_commit'][:12]} {APPLIES[applies]}" if applies else ""))
         if row["checked_at"]:
             lines.append(f"\ncheck-kernel-fix, run {_day(row['checked_at'])}: {row['summary'] or '?'}")
             lines.append(row["output"].rstrip())
@@ -531,6 +606,7 @@ def cve_items(store, bug_url: str, today: date | None = None) -> list[Item]:
             # Reassigned to someone else: theirs to finish, so no flag.
             attention=(unfinished or deadline["state"] == "late" and not owner) and owner != "reassigned",
             extra={"bug": row["bug"], "branches": [(b["branch"], b["state"]) for b in branches],
+                   "applies": {b["branch"]: applies_of(b) for b in branches if applies_of(b)},
                    "owner": owner, "not_handled": not_handled(branches), "deadline": deadline},
         ))
     return items
