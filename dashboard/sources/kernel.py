@@ -169,10 +169,10 @@ async def check_kernel_fix(cfg: KernelConfig, cve: str) -> tuple[str, str]:
     return out, f"check-kernel-fix {cve} failed (keeping the previous result): {detail}"
 
 
-async def show(cfg: KernelConfig, *shas: str) -> str:
-    """Upstream commits from the Linux clone: message, changed files and diff."""
+async def show(cfg: KernelConfig, *shas: str, context: int = 3) -> str:
+    """Upstream commits from the Linux clone: message, changed files and diff (``context`` lines around changes)."""
     code, out, err = await run_full(cfg, "git", "-C", str(cfg.linux_path), "show", "--no-color", "--no-ext-diff",
-                                    "--format=fuller", "--stat", "--patch", *shas)
+                                    "--format=fuller", "--stat", "--patch", f"-U{context}", *shas)
     if code != 0:
         raise SourceError(f"git show {' '.join(s[:12] for s in shas)} in {cfg.linux_path} failed ({error_text(err)})")
     return out

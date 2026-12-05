@@ -66,7 +66,10 @@ class Ui(Protocol):
         """A line typed under the log (not a dialog); empty when the user is done."""
         ...
 
-    async def view(self, title: str, text: str) -> None: ...
+    async def view(self, title: str, text: str, remake=None, sha: str = "", linux: Path | None = None) -> None:
+        """Show ``text``; ``remake(context)`` makes it again with that many context lines (an awaitable), and
+        ``sha``/``linux`` name the upstream commit it is about (the viewer's AI review can look at its code)."""
+        ...
 
     async def compare(self, title: str, left: Path, right: Path) -> None:
         """Show two files side by side (read-only)."""
@@ -574,11 +577,14 @@ class Backporter:
         await must(self.worktree, "git", "commit", "-q", "-m", f"Refresh {path}{refs}\n\nAlt-commit", "--", path)
 
     async def view(self, sha: str, name: str = "") -> None:
-        text = (await run(self.linux, "git", "show", "--stat", "-p", sha))[1]
-        if name:
-            text = f"=== patches.suse/{name} (as it would be committed)\n" \
-                   f"{(self.worktree / 'patches.suse' / name).read_text(errors='replace')}\n\n=== upstream\n{text}"
-        await self.ui.view(f"{sha[:12]}", text)
+        async def make(context: int = 3) -> str:
+            text = (await run(self.linux, "git", "show", "--stat", "-p", f"-U{context}", sha))[1]
+            if name:
+                text = f"=== patches.suse/{name} (as it would be committed)\n" \
+                       f"{(self.worktree / 'patches.suse' / name).read_text(errors='replace')}\n\n=== upstream\n{text}"
+            return text
+
+        await self.ui.view(f"{sha[:12]}", await make(), remake=make, sha=sha, linux=self.linux)
 
     # Driving it
 
@@ -1295,7 +1301,7 @@ class ConsoleUi:
     async def prompt(self, question: str) -> str:
         return await read_line(f"{question} ")
 
-    async def view(self, title: str, text: str) -> None:
+    async def view(self, title: str, text: str, remake=None, sha: str = "", linux: Path | None = None) -> None:
         import pydoc
 
         if self.viewer and await asyncio.to_thread(run_viewer, self.viewer, text):

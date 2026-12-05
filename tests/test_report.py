@@ -192,13 +192,16 @@ def test_obs_request_activities_grouped_by_package():
 def test_obs_commit_activities():
     in_week = int(datetime(2026, 11, 24, tzinfo=timezone.utc).timestamp())
     root = ET.fromstring(f"""<revisionlist>
-      <revision rev="1"><time>{in_week}</time><user>me</user><comment>- Update to 2.0
+      <revision rev="1"><time>{in_week}</time><user>me</user><comment>New package</comment></revision>
+      <revision rev="4"><time>{in_week}</time><user>me</user><comment>- Update to 2.0
 - fix build</comment></revision>
       <revision rev="2"><time>{in_week}</time><user>other</user><comment>x</comment></revision>
       <revision rev="3"><time>{in_week - 30 * 86400}</time><user>me</user><comment>old</comment></revision>
+      <revision rev="5"><time>{in_week}</time><user>me</user><comment>[info=7cf21f638737]</comment></revision>
     </revisionlist>""")
     acts = obs.commit_activities("prj", "pkg", root, "me", START, END)
-    assert [(a.key, a.text) for a in acts] == [("obs:prj/pkg", "Committed: Update to 2.0")]
+    assert [(a.key, a.text) for a in acts] == [("obs:prj/pkg", "Created the package: New package"),
+                                               ("obs:prj/pkg", "Committed: Update to 2.0")]  # no scmsync revision
 
 
 def test_store_journal_and_topic_events():

@@ -334,7 +334,6 @@ def test_show(world):
 
 def test_enter_and_double_click_view_the_commit(monkeypatch, tmp_path):
     from dashboard.app import Dashboard
-    from dashboard.screens import ScreenUi
 
     store = Store(":memory:")
     store.save_cache("gitfixes:SL-16.1", [fix(1, "drm: one"), fix(2, "drm: two")])
@@ -349,12 +348,19 @@ def test_enter_and_double_click_view_the_commit(monkeypatch, tmp_path):
     async def show(cfg, sha):
         return f"commit {sha}"
 
-    async def view(self, title, text):
-        viewed.append(text[7])
+    from dashboard import app as app_module
+    from dashboard.viewer import ViewerScreen
 
+    class Recorder(ViewerScreen):
+        def __init__(self, title, subject, *args, **kwargs):
+            super().__init__(title, subject, *args, **kwargs)
+            viewed.append(subject.text[7])
+            subjects.append(subject)
+
+    subjects = []
+    monkeypatch.setattr(app_module, "ViewerScreen", Recorder)
     monkeypatch.setattr(gitfixes, "branch_states", branch_states)
     monkeypatch.setattr(kernel, "show", show)
-    monkeypatch.setattr(ScreenUi, "view", view)
     app = Dashboard(cfg, store)
     monkeypatch.setattr(app, "action_refresh", lambda: None)
 
@@ -368,6 +374,11 @@ def test_enter_and_double_click_view_the_commit(monkeypatch, tmp_path):
             async def settle():
                 await pilot.pause()
                 await app.workers.wait_for_complete()
+                await pilot.pause()
+                if len(app.screen_stack) > 1:
+                    assert isinstance(app.screen, ViewerScreen)
+                    await pilot.press("q")
+                    await pilot.pause()
 
             await pilot.press("enter")
             await settle()
@@ -435,7 +446,6 @@ def test_the_commits_of_a_cve():
 
 def test_enter_on_a_cve_views_its_commit(monkeypatch, tmp_path):
     from dashboard.app import Dashboard
-    from dashboard.screens import ScreenUi
 
     store = Store(":memory:")
     store.save_cve("CVE-2026-1", bug="1", title="CVE-2026-1: kernel: one", summary="NO ACTION NEEDED",
@@ -447,11 +457,18 @@ def test_enter_on_a_cve_views_its_commit(monkeypatch, tmp_path):
         shown.append(shas)
         return "commit"
 
-    async def view(self, title, text):
-        viewed.append(title)
+    from dashboard import app as app_module
+    from dashboard.viewer import ViewerScreen
 
+    class Recorder(ViewerScreen):
+        def __init__(self, title, subject, *args, **kwargs):
+            super().__init__(title, subject, *args, **kwargs)
+            viewed.append(title)
+            subjects.append(subject)
+
+    subjects = []
+    monkeypatch.setattr(app_module, "ViewerScreen", Recorder)
     monkeypatch.setattr(kernel, "show", show)
-    monkeypatch.setattr(ScreenUi, "view", view)
     app = Dashboard(load_config(tmp_path / "config.toml"), store)
     monkeypatch.setattr(app, "action_refresh", lambda: None)
 
@@ -467,6 +484,9 @@ def test_enter_on_a_cve_views_its_commit(monkeypatch, tmp_path):
             await pilot.pause()
             await app.workers.wait_for_complete()
             assert shown == [("a" * 40,)] and viewed == ["CVE-2026-1: kernel: one"]
+            assert subjects[0].kind == "kernel" and subjects[0].sha == "a" * 40
+            await pilot.press("q")
+            await pilot.pause()
             table.move_cursor(row=rows.index("CVE-2026-2"))
             await pilot.press("enter")
             await pilot.pause()

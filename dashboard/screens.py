@@ -12,9 +12,10 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
-    Button, Footer, Input, Label, OptionList, RadioButton, RadioSet, RichLog, Static, Switch, TabbedContent, TabPane,
-    TextArea,
+    Button, Footer, Input, Label, OptionList, RadioButton, RadioSet, RichLog, SelectionList, Static, Switch,
+    TabbedContent, TabPane, TextArea,
 )
+from textual.widgets.selection_list import Selection
 from textual.widgets.option_list import Option
 
 from dashboard import backport, logs, mail, report, settings
@@ -533,6 +534,9 @@ class SettingsScreen(Screen[bool]):
                                 yield Input(shown, id=widget_id, password=st.secret)
                             if st.help:
                                 yield Static(st.help, classes="setting-help")
+                            if (section.name, st.key) == ("github", "report_repos"):
+                                with Horizontal(classes="buttons"):
+                                    yield Button("Choose repos…", id="pick-github-repos")
                         yield Static("\n".join(notes[section.name]), classes="notes", id=f"notes-{section.name}")
                         with Horizontal(classes="buttons"):
                             if section.name in settings.TESTS:
@@ -558,6 +562,26 @@ class SettingsScreen(Screen[bool]):
             self.run_test(button_id.removeprefix("test-"))
         elif button_id.startswith("save-"):
             self.action_save()
+        elif button_id == "pick-github-repos":
+            self.pick_repos()
+
+    def pick_repos(self) -> None:
+        """Choose report_repos from a list of the accounts' repositories."""
+        try:
+            values = self.collect()
+        except ValueError as exc:
+            self.notify(str(exc), severity="error")
+            return
+        cfg = settings.section_config(settings.SECTION["github"], values["github"])
+        if not cfg.accounts:
+            self.notify("Add your account(s) above first.", severity="warning")
+            return
+
+        def chosen(repos: list[str] | None) -> None:
+            if repos is not None:
+                self.query_one("#github--report_repos", Input).value = ", ".join(repos)
+
+        self.app.push_screen(RepoPicker(cfg), chosen)
 
     @work(group="settings-test", exit_on_error=False)
     async def run_test(self, name: str) -> None:
@@ -603,6 +627,104 @@ class SettingsScreen(Screen[bool]):
                 self.dismiss(False)
 
         self.app.push_screen(ConfirmScreen("Close settings without saving?"), confirm)
+
+
+class RepoPicker(ModalScreen[list[str] | None]):
+    """Tick the repositories whose work goes into the weekly report (report_repos).
+
+    Lists the accounts' public repositories (own, member, contributed to). Patterns like owner/*
+    are kept as they are; repos chosen earlier that aren't listed any more stay chosen.
+    """
+
+    SCOPED_CSS = False
+    DEFAULT_CSS = DIALOG_CSS + """
+    RepoPicker SelectionList {
+        height: auto;
+        max-height: 24;
+        margin-top: 1;
+    }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel"), Binding("ctrl+s", "done", "Done", priority=True)]
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.patterns = [r for r in cfg.report_repos if "/" not in r or any(c in r for c in "*?[")]
+        self.chosen = {r for r in cfg.report_repos if r not in self.patterns}
+        self.repos: list[dict] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label("Repositories whose work goes into the weekly report")
+            yield Input(placeholder="filter", id="repo-filter", compact=True)
+            yield Static("Loading the repositories…", id="repo-status")
+            yield SelectionList[str](id="repo-list")
+            kept = f"  ·  kept as they are: {', '.join(self.patterns)}" if self.patterns else ""
+            yield Label(f"space ticks · ctrl+s done · Esc cancels{kept}", classes="hint")
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="repo-cancel")
+                yield Button("Done", variant="primary", id="repo-done")
+
+    def on_mount(self) -> None:
+        self.load()
+
+    @work(exit_on_error=False)
+    async def load(self) -> None:
+        from dashboard.sources import github
+
+        status = self.query_one("#repo-status", Static)
+        try:
+            self.repos = await github.repos(self.cfg)
+        except SourceError as exc:
+            status.update(Text(str(exc), style="bold red"))
+            return
+        listed = {r["name"].lower() for r in self.repos}
+        self.repos = [{"name": n, "description": "", "why": "chosen before"}
+                      for n in sorted(self.chosen) if n.lower() not in listed] + self.repos
+        status.update(f"{len(self.repos)} public repositories")
+        self.show()
+        self.query_one("#repo-list").focus()
+
+    def show(self) -> None:
+        words = self.query_one("#repo-filter", Input).value.lower().split()
+        chosen = {c.lower() for c in self.chosen}
+        selections = []
+        for repo in self.repos:
+            text = f"{repo['name']} {repo['description']} {repo['why']}".lower()
+            if all(w in text for w in words):
+                label = Text(repo["name"], style="bold")
+                label.append(f"  {repo['why']}", style="dim")
+                if repo["description"]:
+                    label.append(f"  {repo['description'][:60]}", style="dim italic")
+                selections.append(Selection(label, repo["name"], repo["name"].lower() in chosen))
+        widget = self.query_one("#repo-list", SelectionList)
+        widget.clear_options()
+        widget.add_options(selections)
+        if selections:
+            widget.highlighted = 0
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "repo-filter" and self.repos:
+            self.show()
+
+    def on_selection_list_selection_toggled(self, event: SelectionList.SelectionToggled) -> None:
+        name = event.selection.value
+        if name in self.chosen:
+            self.chosen.discard(name)
+        else:
+            self.chosen = {c for c in self.chosen if c.lower() != name.lower()} | {name}
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.action_done() if event.button.id == "repo-done" else self.action_cancel()
+
+    def action_done(self) -> None:
+        listed = [r["name"] for r in self.repos if r["name"] in self.chosen]
+        others = sorted(self.chosen - set(listed))
+        self.dismiss(self.patterns + listed + others)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class ChoiceScreen(ModalScreen[str]):
@@ -798,8 +920,10 @@ class BackportDialog(ModalScreen[dict | None]):
 class ScreenUi:
     """The Ui protocol of dashboard.backport: the log goes to the screen, questions are dialogs."""
 
-    def __init__(self, screen: Screen, viewer: str = "", diff_viewer: str = "", editor: str = ""):
+    def __init__(self, screen: Screen, viewer: str = "", diff_viewer: str = "", editor: str = "",
+                 ollama=None):
         self.screen = screen
+        self.ollama = ollama  # set: patches open in the dashboard's viewer (with an AI review), not in ``viewer``
         self.viewer = backport.viewer_command(viewer)
         self.diff_viewer = diff_viewer
         self.editor = editor
@@ -826,7 +950,14 @@ class ScreenUi:
     async def prompt(self, question: str) -> str:
         return await self.screen.prompt(question)
 
-    async def view(self, title: str, text: str) -> None:
+    async def view(self, title: str, text: str, remake=None, sha: str = "", linux=None) -> None:
+        if self.ollama is not None:
+            from dashboard.review import Subject
+            from dashboard.viewer import ViewerScreen
+
+            subject = Subject("kernel", title, text, sha=sha, linux=linux if sha else None)
+            await self.screen.app.push_screen_wait(ViewerScreen(title, subject, self.ollama, remake=remake))
+            return
         if self.viewer:
             # Hand the terminal to the viewer (tig gives syntax highlighting), then come back.
             try:
@@ -919,7 +1050,8 @@ class BackportScreen(Screen):
             self._prompt.set_result(event.value)
 
     def on_mount(self) -> None:
-        self.ui = ScreenUi(self, self.config.kernel.viewer, self.config.kernel.diff_viewer, self.config.kernel.editor)
+        self.ui = ScreenUi(self, self.config.kernel.viewer, self.config.kernel.diff_viewer, self.config.kernel.editor,
+                           ollama=self.config.ollama)
         self.worker = self.run_backport()
 
     @work(exclusive=True, exit_on_error=False)

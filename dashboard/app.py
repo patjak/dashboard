@@ -23,10 +23,12 @@ from dashboard.config import CONFIG_PATH, DATA_DIR, Config, load_config
 from dashboard.models import TOPIC_STATUSES, Item, JournalEntry, Topic, report_label
 from dashboard.screens import (
     BackportDialog, BackportScreen, ConfirmScreen, JournalScreen, NoteScreen, PasswordScreen, PeriodScreen,
-    ReportScreen, ScreenUi, SettingsScreen, TopicScreen, ViewScreen,
+    ReportScreen, SettingsScreen, TopicScreen, ViewScreen,
 )
 from dashboard.sources import SourceError, bugzilla, github, gitfixes, jira, kernel, obs
 from dashboard.store import Store
+from dashboard.review import Subject
+from dashboard.viewer import ViewerScreen
 from dashboard.widgets import JobBar
 
 SOURCES = {
@@ -87,9 +89,10 @@ class FilterInput(Input):
 
 
 class CommitTable(DataTable):
-    """A list of upstream commits (git-fixes, CVEs): Enter or a double click shows the commit."""
+    """A list whose rows can be shown in the patch viewer (git-fixes and CVEs: the commit; GitHub: the issue
+    or pull request): Enter or a double click."""
 
-    BINDINGS = [Binding("enter", "app.view_commit", "View commit")]
+    BINDINGS = [Binding("enter", "app.view_commit", "View")]
 
     def on_click(self, event: events.Click) -> None:
         # Not RowSelected: that also comes from a single click on the current row.
@@ -209,7 +212,7 @@ class Dashboard(App):
                 yield CommitTable(id="table-gitfixes")
             for name in LATE_TABS:
                 with TabPane(SOURCES[name][0], id=name):
-                    yield DataTable(id=f"table-{name}")
+                    yield CommitTable(id=f"table-{name}")
         with VerticalScroll(id="detail"):
             yield Static(id="detail-text")
         yield JobBar(id="jobs")
@@ -695,17 +698,34 @@ class Dashboard(App):
             else:
                 self.notify(f"No upstream commit known for {item.id} (check-kernel-fix hasn't named one).",
                             severity="warning")
+        elif item.source == "github":
+            repo, _, number = item.id.partition("#")
+            if number.isdigit() and item.extra.get("accounts"):
+                self.view_commit(item, [], github.show(item.extra["accounts"][0], repo, int(number)))
+            elif item.url:  # a release, CI run, ...: nothing to show here
+                self.open_url(item.url)
 
     @work(group="view-commit", exclusive=True, exit_on_error=False)
-    async def view_commit(self, item: Item, shas: list[str]) -> None:
-        """Upstream commits in the patch viewer (tig)."""
+    async def view_commit(self, item: Item, shas: list[str], text=None) -> None:
+        """Upstream commits, or ``text`` (an awaitable), in the viewer (with an AI review on a)."""
         try:
-            text = await kernel.show(self.config.kernel, *shas)
+            text = await text if text is not None else await kernel.show(self.config.kernel, *shas)
         except SourceError as exc:
-            self.notify(str(exc), title="Can't show the commit", severity="error")
+            self.notify(str(exc), title=f"Can't show {item.id}", severity="error")
             return
         title = item.title if item.id in item.title else f"{item.id}: {item.title}"
-        await ScreenUi(self.screen, self.config.kernel.viewer).view(title, text)
+        if item.source == "github":
+            subject = Subject("pr" if text.startswith("Pull request") else "issue", title, text,
+                              [line for line in item.detail.splitlines() if line.strip()])
+        else:  # an upstream kernel commit: the AI may look at the code around it
+            linux = self.config.kernel.linux_path
+            background = [line for line in item.detail.splitlines() if line.strip()][:60]
+            subject = Subject("kernel", title, text, background, sha=shas[0] if shas else "",
+                              linux=linux if linux.name and (linux / ".git").exists() else None)
+        remake = None if item.source == "github" else (
+            lambda context: kernel.show(self.config.kernel, *shas, context=context))
+        self.push_screen(ViewerScreen(title, subject, self.config.ollama, item.url, remake,
+                                      no_context="GitHub serves pull request diffs with 3 lines of context."))
 
     def action_select_fix(self) -> None:
         table = self.table("gitfixes")

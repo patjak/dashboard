@@ -202,7 +202,7 @@ class FakeUi:
     async def text(self, question):
         return self.answers.pop(0)
 
-    async def view(self, title, text):
+    async def view(self, title, text, **kwargs):
         self.lines.append(f"VIEW {title}")
 
     async def compare(self, title, left, right):

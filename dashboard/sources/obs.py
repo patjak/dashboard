@@ -1,7 +1,11 @@
 """Open Build Service, via ``osc api`` so osc's existing credentials are reused.
 
-Collects the packages I maintain (directly, or every package in configured
-projects), their build results, and open requests involving me.
+Collects the packages I maintain (directly, every package in configured projects, or in my home
+project and its subprojects), their build results, and open requests involving me.
+
+For the report: requests, my commits to those packages, and for home packages that OBS syncs from
+git (``<scmsync>``, e.g. src.opensuse.org) my commits in that repository, read from its public
+Gitea API, since OBS only mirrors them.
 """
 
 from __future__ import annotations
@@ -12,7 +16,8 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote
+import re
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -215,14 +220,33 @@ def limited_api(cfg: ObsConfig):
     return api
 
 
-async def maintained_packages(cfg: ObsConfig, api) -> set[tuple[str, str]]:
-    """(project, package) pairs I maintain directly or via a configured project."""
+async def home_packages(cfg: ObsConfig, api) -> set[tuple[str, str]]:
+    """The packages in home:<user> and its subprojects (when ``home`` is on)."""
+    if not cfg.home or not cfg.user:
+        return set()
+    home = f"home:{cfg.user}"
+    root = await api(f"/search/project/id?match={quote(f'@name={home!r} or starts-with(@name,{home + chr(58)!r})')}")
+    projects = sorted(p.get("name") for p in root.iter("project") if p.get("name"))
+    listings = await asyncio.gather(*(api(f"/source/{quote(p)}") for p in projects), return_exceptions=True)
+    packages = set()
+    for project, listing in zip(projects, listings):
+        if isinstance(listing, SourceError):
+            continue  # one unreadable project shouldn't hide the others
+        if isinstance(listing, BaseException):
+            raise listing
+        packages.update(parse_project_packages(project, listing))
+    return packages
+
+
+async def maintained_packages(cfg: ObsConfig, api, home: set[tuple[str, str]] | None = None) -> set[tuple[str, str]]:
+    """(project, package) pairs I maintain directly, via a configured project, or in my home projects."""
     user_match = quote(f"person/@userid='{cfg.user}'")
-    maintained_xml, *project_xmls = await asyncio.gather(
+    maintained_xml, home_found, *project_xmls = await asyncio.gather(
         api(f"/search/package/id?match={user_match}"),
+        home_packages(cfg, api) if home is None else asyncio.sleep(0, home),
         *(api(f"/source/{quote(p)}") for p in cfg.projects),
     )
-    packages = set(parse_maintained(maintained_xml))
+    packages = set(parse_maintained(maintained_xml)) | home_found
     for project, root in zip(cfg.projects, project_xmls):
         packages.update(parse_project_packages(project, root))
     return packages
@@ -321,13 +345,74 @@ def commit_activities(project: str, package: str, root: ET.Element, user: str,
         if not start <= when < end:
             continue
         comment = (rev.findtext("comment") or "").strip()
+        if SYNC_RE.match(comment):
+            continue  # OBS syncing from git: the git commits are the work
         first = comment.splitlines()[0].lstrip("- ").strip() if comment else ""
+        if rev.get("rev") == "1":
+            text = f"Created the package: {first}" if first else "Created the package"
+        else:
+            text = f"Committed: {first}" if first else f"Committed r{rev.get('rev')}"
         ref, title = package_label(project, package)
-        out.append(Activity(
-            key=f"obs:{project}/{package}", ref=ref, title=title,
-            when=when.isoformat(), text=f"Committed: {first}" if first else f"Committed r{rev.get('rev')}",
-        ))
+        out.append(Activity(key=f"obs:{project}/{package}", ref=ref, title=title, when=when.isoformat(), text=text))
     return out
+
+
+GIT_TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests replace it
+SYNC_RE = re.compile(r"^\[info=[0-9a-f]+\]$")  # a revision made by OBS's scmsync
+
+
+def scm_repo(url: str) -> tuple[str, str, str] | None:
+    """(base URL, owner/repo, branch) of an scmsync URL like https://src.opensuse.org/me/pkg#main."""
+    parts = urlsplit(url.strip())
+    path = parts.path.strip("/").removesuffix(".git")
+    if parts.scheme not in ("http", "https") or not parts.netloc or path.count("/") != 1:
+        return None
+    return f"{parts.scheme}://{parts.netloc}", path, parts.fragment
+
+
+def git_activities(commits: list[dict], project: str, package: str, user: str,
+                   start: datetime, end: datetime) -> list[Activity]:
+    """My commits (Gitea API JSON) in [start, end): the repository's first one created the package."""
+    out = []
+    ref, title = package_label(project, package)
+    for c in commits:
+        if ((c.get("author") or {}).get("login") or "").lower() != user.lower():
+            continue
+        info = c.get("commit") or {}
+        when = (info.get("author") or {}).get("date", "")
+        ts = parse_time(when)
+        if not ts or not start <= ts < end:
+            continue
+        first = (info.get("message") or "").strip().splitlines()[0:1]
+        first = first[0].strip() if first else ""
+        text = "Created the package" if not c.get("parents") else "Committed"
+        out.append(Activity(key=f"obs:{project}/{package}", ref=ref, title=title, when=ts.isoformat(),
+                            text=f"{text}: {first}" if first else text))
+    return out
+
+
+async def gitea_commits(url: str, start: datetime, end: datetime) -> list[dict]:
+    """Commits of an scmsync repository in the period, from its public Gitea API ([] if it isn't one)."""
+    repo = scm_repo(url)
+    if not repo:
+        return []
+    base, path, branch = repo
+    iso = lambda t: t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+    params = {"since": iso(start - timedelta(days=1)), "until": iso(end + timedelta(days=1)), "limit": 50,
+              "stat": "false", "verification": "false", "files": "false"}
+    if branch:
+        params["sha"] = branch
+    try:
+        async with httpx.AsyncClient(base_url=base, timeout=30, transport=GIT_TRANSPORT) as client:
+            resp = await client.get(f"/api/v1/repos/{path}/commits", params=params)
+    except httpx.TransportError as exc:
+        raise SourceError(f"OBS: {base}/{path}: {exc}") from exc
+    if resp.status_code in (404, 409):  # not a Gitea, or an empty repository
+        return []
+    if resp.is_error:
+        raise SourceError(f"OBS: {base}/{path}: HTTP {resp.status_code}")
+    data = resp.json()
+    return data if isinstance(data, list) else []
 
 
 async def activity(cfg: ObsConfig, start: datetime, end: datetime) -> list[Activity]:
@@ -339,8 +424,9 @@ async def activity(cfg: ObsConfig, start: datetime, end: datetime) -> list[Activ
         f"(@creator='{u}' or state/@who='{u}') and state/@when>='{since}'",
         f"review/@by_user='{u}' and state/@when>='{since}'",
     ]
+    home = await home_packages(cfg, api)
     packages, *request_roots = await asyncio.gather(
-        maintained_packages(cfg, api),
+        maintained_packages(cfg, api, home),
         *(api(f"/search/request?match={quote(q)}") for q in queries),
     )
 
@@ -350,10 +436,23 @@ async def activity(cfg: ObsConfig, start: datetime, end: datetime) -> list[Activ
 
     async def history(project: str, package: str) -> list[Activity]:
         try:
+            if (project, package) in home:
+                meta = await api(f"/source/{quote(project)}/{quote(package)}/_meta")
+                if scm := (meta.findtext("scmsync") or "").strip():
+                    return git_activities(await gitea_commits(scm, start, end), project, package, u, start, end)
             root = await api(f"/source/{quote(project)}/{quote(package)}/_history?limit=50")
+            acts = commit_activities(project, package, root, u, start, end)
+            if any(a.text.startswith("Created the package") for a in acts):
+                # Revision 1 of a link is a branch (osc branch), not a new package.
+                link = (await api(f"/source/{quote(project)}/{quote(package)}")).find("linkinfo")
+                if link is not None and link.get("project"):
+                    origin = f"{link.get('project')}/{link.get('package') or package}"
+                    for a in acts:
+                        if a.text.startswith("Created the package"):
+                            a.text = f"Branched from {origin}"
         except SourceError:
             return []
-        return commit_activities(project, package, root, u, start, end)
+        return acts
 
     for acts in await asyncio.gather(*(history(p, n) for p, n in sorted(packages))):
         out += acts

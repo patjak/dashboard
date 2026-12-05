@@ -37,6 +37,9 @@ REASONS = {"review_requested": "review requested", "mention": "mentioned", "team
            "author": "yours", "comment": "commented", "subscribed": "watching", "state_change": "state changed",
            "manual": "subscribed", "security_alert": "security alert", "invitation": "invitation"}
 
+# Pull requests from others to repositories I can merge in, that nobody has reviewed yet, wait on me.
+MAINTAINER = {"ADMIN", "MAINTAIN"}
+
 _tokens: dict[str, str] = {}
 
 
@@ -98,6 +101,14 @@ async def api(account: str, path: str, paginate: bool = False):
     return data
 
 
+async def api_text(account: str, path: str, accept: str) -> str:
+    """GET a REST path as plain text, e.g. a pull request as a diff."""
+    code, out, err = await _gh(["api", path, "-H", f"Accept: {accept}"], await token(account))
+    if code != 0:
+        raise SourceError(f"GitHub ({account}): {path}: {_error(err, code)}")
+    return out
+
+
 async def graphql(account: str, query: str, variables: dict | None = None) -> dict:
     body = json.dumps({"query": query, "variables": variables or {}}).encode()
     code, out, err = await _gh(["api", "graphql", "--input", "-"], await token(account), stdin=body)
@@ -117,15 +128,17 @@ _FIELDS = """
   __typename
   ... on Issue { number title url state updatedAt repository { nameWithOwner isPrivate }
                  author { login } assignees(first: 10) { nodes { login } } labels(first: 10) { nodes { name } } }
-  ... on PullRequest { number title url state isDraft updatedAt repository { nameWithOwner isPrivate }
+  ... on PullRequest { number title url state isDraft updatedAt repository { nameWithOwner isPrivate viewerPermission }
+                       reviews { totalCount }
                        author { login } assignees(first: 10) { nodes { login } } labels(first: 10) { nodes { name } }
                        reviewDecision reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }
                        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }
 """
 SEARCH = f"""
-query($involves: String!, $review: String!) {{
+query($involves: String!, $review: String!, $maintained: String!) {{
   involves: search(query: $involves, type: ISSUE, first: 100) {{ nodes {{ {_FIELDS} }} }}
   review: search(query: $review, type: ISSUE, first: 50) {{ nodes {{ {_FIELDS} }} }}
+  maintained: search(query: $maintained, type: ISSUE, first: 100) {{ nodes {{ {_FIELDS} }} }}
 }}
 """
 
@@ -150,6 +163,7 @@ def parse_node(node: dict, account: str) -> Item | None:
     if commits:
         checks = ((commits[0].get("commit") or {}).get("statusCheckRollup") or {}).get("state", "") or ""
     mine = author.lower() == account.lower()
+    maintainer = repo.get("viewerPermission") in MAINTAINER
     status, attention = "open", False
     if is_pr:
         decision = node.get("reviewDecision") or ""
@@ -159,6 +173,9 @@ def parse_node(node: dict, account: str) -> Item | None:
             status, attention = "checks failing", True
         elif mine and decision == "CHANGES_REQUESTED":
             status, attention = "changes requested", True
+        elif (maintainer and not mine and not node.get("isDraft")
+              and not (node.get("reviews") or {}).get("totalCount")):
+            status, attention = "needs review", True  # mine to review as the maintainer
         elif node.get("isDraft"):
             status = "draft"
         elif decision == "APPROVED":
@@ -246,9 +263,11 @@ def merge(items: list[Item]) -> list[Item]:
 
 async def fetch_account(cfg: GitHubConfig, account: str) -> list[Item]:
     variables = {"involves": f"involves:{account} is:open archived:false sort:updated-desc",
-                 "review": f"review-requested:{account} is:open archived:false sort:updated-desc"}
+                 "review": f"review-requested:{account} is:open archived:false sort:updated-desc",
+                 # pull requests to my own repositories, whoever they involve
+                 "maintained": f"user:{account} is:pr is:open archived:false -author:{account} sort:updated-desc"}
     data = await graphql(account, SEARCH, variables)
-    nodes = (data.get("involves") or {}).get("nodes", []) + (data.get("review") or {}).get("nodes", [])
+    nodes = [n for alias in ("involves", "review", "maintained") for n in (data.get(alias) or {}).get("nodes", [])]
     items = [i for n in nodes if n and (i := parse_node(n, account))]
     if cfg.notifications:
         for n in await api(account, "/notifications?per_page=50", paginate=True):
@@ -283,6 +302,99 @@ class PartialResult(SourceError):
     def __init__(self, items: list[Item], message: str):
         super().__init__(message)
         self.items = items
+
+
+# Showing an issue or pull request (Enter on the tab)
+
+def _when(ts: str) -> str:
+    t = parse_time(ts)
+    return t.astimezone().strftime("%Y-%m-%d %H:%M") if t else ""
+
+
+def _body(text: str | None) -> str:
+    text = (text or "").replace("\r\n", "\n").strip()
+    return "\n".join(f"    {line}".rstrip() for line in text.splitlines()) if text else "    (no description)"
+
+
+def render_issue(issue: dict, comments: list[dict], reviews: list[dict], diff: str) -> str:
+    """An issue or pull request as text: header, description, the conversation by date, then the diff."""
+    is_pr = "pull_request" in issue
+    repo = re.sub(r"^https://api\.github\.com/repos/", "", issue.get("repository_url", ""))
+    state = issue.get("state", "")
+    if is_pr and (issue.get("pull_request") or {}).get("merged_at"):
+        state = "merged"
+    lines = [f"{'Pull request' if is_pr else 'Issue'} {repo}#{issue.get('number')}: {issue.get('title', '')}",
+             f"Author: {(issue.get('user') or {}).get('login', '?')}   State: {state}   "
+             f"Opened: {_when(issue.get('created_at', ''))}   Updated: {_when(issue.get('updated_at', ''))}"]
+    for label, values in (("Labels", [x.get("name") for x in issue.get("labels") or []]),
+                          ("Assignees", [x.get("login") for x in issue.get("assignees") or []])):
+        if values:
+            lines.append(f"{label}: {', '.join(v for v in values if v)}")
+    lines += [issue.get("html_url", ""), "", _body(issue.get("body"))]
+    said = [(c.get("created_at", ""), (c.get("user") or {}).get("login", "?"), "", c.get("body")) for c in comments]
+    said += [(r.get("submitted_at", ""), (r.get("user") or {}).get("login", "?"),
+              (r.get("state") or "").lower().replace("_", " "), r.get("body"))
+             for r in reviews if r.get("body") or (r.get("state") or "") in ("APPROVED", "CHANGES_REQUESTED")]
+    if said:
+        lines += ["", f"--- {len(said)} comment{'s' if len(said) != 1 else ''} ---"]
+        for when, who, review, body in sorted(said):
+            lines += ["", f"{who}, {_when(when)}{f' (review: {review})' if review else ''}:"]
+            if body and body.strip():
+                lines.append(_body(body))
+    if diff.strip():
+        lines += ["", diff.rstrip()]
+    return "\n".join(lines) + "\n"
+
+
+async def show(account: str, repo: str, number: int) -> str:
+    base = f"/repos/{repo}"
+    issue = await api(account, f"{base}/issues/{number}")
+    comments = await api(account, f"{base}/issues/{number}/comments?per_page=100", paginate=True)
+    reviews, diff = [], ""
+    if "pull_request" in issue:
+        reviews = await api(account, f"{base}/pulls/{number}/reviews?per_page=100", paginate=True)
+        diff = await api_text(account, f"{base}/pulls/{number}", "application/vnd.github.diff")
+    return render_issue(issue, comments, reviews, diff)
+
+
+# Repositories to choose from (for report_repos)
+
+REPOS = """
+query($login: String!) {
+  user(login: $login) {
+    repositories(first: 100, privacy: PUBLIC, ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
+                 orderBy: {field: PUSHED_AT, direction: DESC}) {
+      nodes { nameWithOwner description isArchived isFork owner { login } }
+    }
+    repositoriesContributedTo(first: 100, privacy: PUBLIC, includeUserRepositories: false,
+                              contributionTypes: [COMMIT, PULL_REQUEST, ISSUE, PULL_REQUEST_REVIEW],
+                              orderBy: {field: PUSHED_AT, direction: DESC}) {
+      nodes { nameWithOwner description isArchived isFork }
+    }
+  }
+}
+"""
+
+
+async def repos(cfg: GitHubConfig) -> list[dict]:
+    """Public repositories the accounts own, can push to, or contributed to (the last year), most recently
+    pushed first: [{"name", "description", "why"}]. Archived ones are left out."""
+    found: dict[str, dict] = {}
+    for account in cfg.accounts:
+        user = (await graphql(account, REPOS, {"login": account})).get("user") or {}
+        nodes = [(n, "") for n in (user.get("repositories") or {}).get("nodes") or []]
+        nodes += [(n, "contributed") for n in (user.get("repositoriesContributedTo") or {}).get("nodes") or []]
+        for node, why in nodes:
+            if not node or node.get("isArchived") or node["nameWithOwner"] in found:
+                continue
+            if not why:
+                owner = ((node.get("owner") or {}).get("login") or "").lower()
+                why = ("yours" if owner == account.lower() else "member") + (", fork" if node.get("isFork") else "")
+            if len(cfg.accounts) > 1:
+                why += f" ({account})"
+            found[node["nameWithOwner"]] = {"name": node["nameWithOwner"], "description": node.get("description") or "",
+                                            "why": why}
+    return list(found.values())
 
 
 # The work report

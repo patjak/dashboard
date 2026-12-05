@@ -62,13 +62,17 @@ SECTIONS = (
         Setting("web_url", "Web URL", "Used for links"),
         Setting("projects", "Extra projects", "Comma-separated; every package in these projects is included"),
         Setting("check_builds", "Check builds", "Show build results per package"),
+        Setting("home", "My home projects", "home:<user> and all its subprojects: their packages in the tab, and "
+                "the work in them in the report (for packages synced from git, e.g. src.opensuse.org, the git "
+                "commits)"),
     ), help="OBS is reached through osc, so osc must already be logged in."),
     Section("github", "GitHub", GitHubConfig, (
         Setting("accounts", "Accounts", "Comma separated GitHub logins. Log in to each once with `gh auth login` "
                 "(gh keeps several accounts)."),
         Setting("notifications", "Notifications", "List your unread notifications in the GitHub tab too"),
         Setting("report_repos", "Repos in the work report", "Comma separated: owner/name, or owner/* for all of an "
-                "owner's repos. Work elsewhere is only shown in the tab. R on the GitHub tab adds or removes a repo."),
+                "owner's repos. Work elsewhere is only shown in the tab. 'Choose repos…' lists yours to tick; R on the GitHub tab adds or "
+                "removes one."),
     ), help="Uses gh's stored logins. Private repositories are left out. Test checks each account's login."),
     Section("kernel", "CVEs", KernelConfig, (
         Setting("repo", "kernel-source checkout", "Where scripts/check-kernel-fix and your origin refs live"),
@@ -92,8 +96,8 @@ SECTIONS = (
         Setting("signature", "Acked-by", "Empty: the repo's git user.name <user.email>"),
         Setting("compile", "Compile backports", "Build the objects of the files a patch touches, with "
                 "config/x86_64/default, before offering to commit it"),
-        Setting("viewer", "Patch viewer", "Command the patch text is piped into, e.g. tig (syntax highlighting) "
-                "or less -R. Empty: the built-in viewer."),
+        Setting("viewer", "Patch viewer (command line)", "For `dashboard backport` on the command line: the patch "
+                "text is piped into it, e.g. tig or less -R. The TUI uses its own viewer."),
         Setting("diff_viewer", "Side-by-side viewer", "Compares an AI suggestion with the original. {left} and "
                 "{right} are the two files, e.g. nvim -R -O {left} {right} (as they are), nvim -d -R {left} {right} (aligned diff), meld. Empty: built-in."),
         Setting("editor", "Editor", "For \"edit by hand\" on a backport; {file} is the patch, e.g. nvim, "

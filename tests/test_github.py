@@ -12,10 +12,12 @@ START = datetime(2026, 11, 23, tzinfo=timezone.utc)
 END = datetime(2026, 11, 30, tzinfo=timezone.utc)
 
 
-def pr(number, repo="me/tool", author="me", private=False, reviewers=(), decision="", checks="SUCCESS", draft=False):
+def pr(number, repo="me/tool", author="me", private=False, reviewers=(), decision="", checks="SUCCESS", draft=False,
+       permission="ADMIN", reviews=0):
     return {"__typename": "PullRequest", "number": number, "title": f"PR {number}", "state": "OPEN",
             "url": f"https://github.com/{repo}/pull/{number}", "updatedAt": f"2026-11-2{number % 10}T10:00:00Z",
-            "isDraft": draft, "repository": {"nameWithOwner": repo, "isPrivate": private}, "author": {"login": author},
+            "isDraft": draft, "repository": {"nameWithOwner": repo, "isPrivate": private, "viewerPermission": permission},
+            "reviews": {"totalCount": reviews}, "author": {"login": author},
             "assignees": {"nodes": []}, "labels": {"nodes": [{"name": "bug"}]}, "reviewDecision": decision,
             "reviewRequests": {"nodes": [{"requestedReviewer": {"login": r}} for r in reviewers]},
             "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": checks}}}]}}
@@ -33,7 +35,8 @@ class FakeGh:
     def __init__(self, logged_in=("me",)):
         self.logged_in = set(logged_in)
         self.calls = []
-        self.search = {"involves": {"nodes": []}, "review": {"nodes": []}}
+        self.search = {"involves": {"nodes": []}, "review": {"nodes": []}, "maintained": {"nodes": []}}
+        self.repos = {}
         self.notifications = []
         self.events = []
         self.contributions = []
@@ -47,8 +50,11 @@ class FakeGh:
             return (0, f"tok-{user}\n", "") if user in self.logged_in else (1, "", "no account found")
         if args[:2] == ["api", "graphql"]:
             query = json.loads(stdin)["query"]
+            self.search_variables = json.loads(stdin)["variables"]
             if "involves:" in query or "$involves" in query:
                 return out({"data": self.search})
+            if "repositoriesContributedTo" in query:
+                return out({"data": {"user": self.repos}})
             if "contributionsCollection" in query:
                 return out({"data": {"user": {"id": "U_me", "contributionsCollection": {
                     "commitContributionsByRepository": self.contributions}}}})
@@ -215,5 +221,177 @@ def test_the_github_tab_and_R(monkeypatch, tmp_path):
             await pilot.pause()
             assert any(str(app.table("overview").get_row_at(i)[2]) == "me/tool#1"
                        for i in range(app.table("overview").row_count))  # needs attention
+
+    asyncio.run(run())
+
+
+def test_maintainer_flag(gh):
+    gh.search["maintained"]["nodes"] = [
+        pr(1, author="someone"),  # nobody has looked at it: mine to review
+        pr(2, author="someone", reviews=1),  # reviewed already
+        pr(3, author="someone", draft=True),
+        pr(4, author="someone", repo="org/lib", permission="WRITE"),  # not a maintainer there
+    ]
+    items = {i.id: i for i in asyncio.run(github.fetch(GitHubConfig(accounts=["me"])))}
+    assert items["me/tool#1"].status == "needs review" and items["me/tool#1"].attention
+    assert [i.id for i in items.values() if i.attention] == ["me/tool#1"]
+    assert "user:me is:pr is:open archived:false -author:me" in gh.search_variables["maintained"]
+
+
+def test_repos_to_choose_from(gh):
+    gh.repos = {
+        "repositories": {"nodes": [
+            {"nameWithOwner": "me/tool", "description": "A tool", "isArchived": False, "isFork": False, "owner": {"login": "me"}},
+            {"nameWithOwner": "me/old", "description": "", "isArchived": True, "isFork": False, "owner": {"login": "me"}},
+            {"nameWithOwner": "me/linux", "description": "", "isArchived": False, "isFork": True, "owner": {"login": "me"}},
+            {"nameWithOwner": "SUSE/kt", "description": "Kernel tools", "isArchived": False, "isFork": False, "owner": {"login": "SUSE"}},
+        ]},
+        "repositoriesContributedTo": {"nodes": [
+            {"nameWithOwner": "x/lib", "description": "", "isArchived": False, "isFork": False},
+            {"nameWithOwner": "me/tool", "description": "A tool", "isArchived": False, "isFork": False},
+        ]},
+    }
+    found = asyncio.run(github.repos(GitHubConfig(accounts=["me"])))
+    assert [(r["name"], r["why"]) for r in found] == [
+        ("me/tool", "yours"), ("me/linux", "yours, fork"), ("SUSE/kt", "member"), ("x/lib", "contributed")]
+
+
+def test_choosing_repos_in_settings(gh, tmp_path):
+    from textual.app import App
+    from textual.widgets import Input, SelectionList
+
+    from dashboard import settings
+    from dashboard.screens import RepoPicker, SettingsScreen
+
+    gh.repos = {"repositories": {"nodes": [
+        {"nameWithOwner": n, "description": "", "isArchived": False, "isFork": False, "owner": {"login": "me"}}
+        for n in ("me/a", "me/b", "me/c")]}, "repositoriesContributedTo": {"nodes": []}}
+    path = tmp_path / "config.toml"
+    path.write_text('[github]\naccounts = ["me"]\nreport_repos = ["SUSE/*", "me/b", "gone/repo"]\n')
+
+    class Host(App):
+        def on_mount(self):
+            self.push_screen(SettingsScreen(path))
+
+    async def run():
+        app = Host()
+        async with app.run_test(size=(160, 50)) as pilot:
+            await pilot.pause()
+            app.screen.query_one("TabbedContent").active = "settings-github"
+            await pilot.pause()
+            app.screen.pick_repos()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            picker = app.screen
+            assert isinstance(picker, RepoPicker)
+            listing = picker.query_one(SelectionList)
+            assert [listing.get_option_at_index(i).value for i in range(listing.option_count)] == \
+                ["gone/repo", "me/a", "me/b", "me/c"]
+            assert sorted(listing.selected) == ["gone/repo", "me/b"]
+            picker.query_one("#repo-filter", Input).value = "me/a"
+            await pilot.pause()
+            assert listing.option_count == 1
+            listing.focus()
+            await pilot.press("space")  # tick me/a
+            await pilot.pause()
+            picker.query_one("#repo-filter", Input).value = ""
+            await pilot.pause()
+            assert sorted(listing.selected) == ["gone/repo", "me/a", "me/b"]  # the filter kept the ticks
+            await pilot.press("ctrl+s")
+            await pilot.pause()
+            field = app.screen.query_one("#github--report_repos", Input)
+            assert field.value == "SUSE/*, gone/repo, me/a, me/b"
+            app.screen.action_save()
+            await pilot.pause()
+            assert settings.read_raw(path)["github"]["report_repos"] == ["SUSE/*", "gone/repo", "me/a", "me/b"]
+
+    asyncio.run(run())
+
+
+def test_showing_an_issue_or_pull_request(gh, monkeypatch):
+    issue = {"number": 7, "title": "Add a flag", "state": "closed", "user": {"login": "someone"},
+             "repository_url": "https://api.github.com/repos/me/tool", "html_url": "https://github.com/me/tool/pull/7",
+             "created_at": "2026-11-20T10:00:00Z", "updated_at": "2026-11-21T10:00:00Z", "labels": [{"name": "bug"}],
+             "assignees": [], "body": "Adds --flag.\r\n\r\n- one\r\n+ two", "pull_request": {"merged_at": "2026-11-21T10:00:00Z"}}
+    comments = [{"created_at": "2026-11-21T09:00:00Z", "user": {"login": "me"}, "body": "Thanks!"}]
+    reviews = [{"submitted_at": "2026-11-20T12:00:00Z", "user": {"login": "me"}, "state": "CHANGES_REQUESTED", "body": "Rename it."},
+               {"submitted_at": "2026-11-20T13:00:00Z", "user": {"login": "x"}, "state": "COMMENTED", "body": ""}]
+    text = github.render_issue(issue, comments, reviews, "diff --git a/x b/x\n+new\n")
+    lines = text.splitlines()
+    assert lines[0] == "Pull request me/tool#7: Add a flag" and "State: merged" in lines[1] and "Labels: bug" in text
+    assert "    - one\n    + two" in text  # the description is indented: it can't pass for a diff
+    assert text.index("me, ") < text.index("Rename it.") < text.index("Thanks!") < text.index("diff --git")
+    assert "(review: changes requested)" in text and "x, " not in text  # an empty comment-only review is left out
+    assert text.endswith("+new\n")
+
+    calls = []
+
+    async def api(account, path, paginate=False):
+        calls.append(path)
+        return {"/repos/me/tool/issues/7": issue}.get(path, [])
+
+    async def api_text(account, path, accept):
+        calls.append((path, accept))
+        return "diff --git a/x b/x\n"
+
+    monkeypatch.setattr(github, "api", api)
+    monkeypatch.setattr(github, "api_text", api_text)
+    assert asyncio.run(github.show("me", "me/tool", 7)).startswith("Pull request me/tool#7")
+    assert ("/repos/me/tool/pulls/7", "application/vnd.github.diff") in calls
+    del issue["pull_request"]
+    calls.clear()
+    assert asyncio.run(github.show("me", "me/tool", 7)).startswith("Issue me/tool#7") and len(calls) == 2
+
+
+def test_enter_on_a_github_row(monkeypatch, tmp_path):
+    from dashboard.app import Dashboard
+    from dashboard.models import Item
+
+    store = Store(":memory:")
+    extra = {"repo": "me/tool", "accounts": ["me"], "reasons": []}
+    store.save_cache("github", [
+        Item("github", "me/tool#1", "PR 1", priority="PR", kind="pr", updated="2026-11-29", extra=dict(extra)),
+        Item("github", "x/lib Release 11", "v2", priority="Release", kind="notification", updated="2026-11-28",
+             url="https://github.com/x/lib/releases", extra=dict(extra))])
+    cfg = load_config(tmp_path / "config.toml")
+    cfg.github.accounts = ["me"]
+    shown, viewed, opened = [], [], []
+
+    async def show(account, repo, number):
+        shown.append((account, repo, number))
+        return "Pull request me/tool#1"
+
+    from dashboard import app as app_module
+    from dashboard.viewer import ViewerScreen
+
+    class Recorder(ViewerScreen):
+        def __init__(self, title, subject, *args, **kwargs):
+            super().__init__(title, subject, *args, **kwargs)
+            viewed.append(title)
+            subjects.append(subject)
+
+    subjects = []
+    monkeypatch.setattr(app_module, "ViewerScreen", Recorder)
+    monkeypatch.setattr(github, "show", show)
+    app = Dashboard(cfg, store)
+    monkeypatch.setattr(app, "action_refresh", lambda: None)
+    monkeypatch.setattr(app, "open_url", opened.append)
+
+    async def run():
+        async with app.run_test(size=(180, 45)) as pilot:
+            await pilot.press("9")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert shown == [("me", "me/tool", 1)] and viewed == ["me/tool#1: PR 1"]
+            assert subjects[0].kind == "pr" and not subjects[0].sha
+            await pilot.press("q")
+            await pilot.pause()
+            app.table("github").move_cursor(row=1)
+            await pilot.press("enter")  # a release: nothing to show, so the browser
+            await pilot.pause()
+            assert opened == ["https://github.com/x/lib/releases"] and len(shown) == 1
 
     asyncio.run(run())

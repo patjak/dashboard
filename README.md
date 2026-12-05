@@ -172,7 +172,7 @@ branch doesn't move, and for `refresh_hours` after it does. Nothing is shown
 when the commit isn't in your upstream clone yet.
 
 **View the commit** with Enter or a double click: the upstream fix (and any
-other commit `check-kernel-fix` names) opens in `viewer` (default `tig`).
+other commit `check-kernel-fix` names) opens in the viewer (see below).
 
 **Deadline:** the CVE bug's Bugzilla deadline is shown in its own column,
 e.g. `2026-12-01 in 3d`, and your CVEs are sorted by it, soonest first.
@@ -245,8 +245,8 @@ upstream clone (`linux_git` or `$LINUX_GIT`).
   everything.
 - **Filter** with `/`: words, a category, a branch, `:clean`, `:conflicts`,
   `:breaks`, `:stable` (tagged for stable) or `:hidden`. Enter or Esc goes back to the list.
-- **View** with Enter or a double click: the upstream commit opens in `viewer`
-  (default `tig`).
+- **View** with Enter or a double click: the upstream commit opens in the viewer
+  (see below).
 - **Backport** with `b`: the selected fixes (`space`), or the one under the
   cursor, with `git-fixes` as References. A fix for a CVE you track is labelled
   and gets the CVE's references, so it's backported on its own.
@@ -269,13 +269,20 @@ to each once with `gh auth login` (gh keeps several accounts side by side).
 Private repositories are left out everywhere.
 
 - **Listed:** open issues and pull requests that involve an account (author,
-  assignee, mentioned, commented) or ask for its review, and unread
+  assignee, mentioned, commented) or ask for its review, open pull requests to
+  your own repositories, and unread
   notifications (switch them off with `notifications = false`).
-- **Attention `!`:** a review requested from you; your PR with failing checks or
-  changes requested; an unread notification that mentions you, assigns you,
+- **Attention `!`:** a review requested from you; a pull request from someone
+  else to a repository you maintain (admin or maintain rights) that nobody has
+  reviewed yet ("needs review"); your PR with failing checks or changes requested; an unread notification that mentions you, assigns you,
   asks for a review, or reports CI.
+- **View** with Enter or a double click: the issue or pull request in the viewer
+  (see below): its description, the comments and reviews by date, and for a
+  pull request the diff. Rows without one (a release, a CI run) open in the browser.
 - **Work report:** only repositories in `report_repos` (`owner/name`, or
-  `owner/*` for all of an owner's) go into it. `R` on a row adds its repo or
+  `owner/*` for all of an owner's) go into it. In Settings, **Choose repos…**
+  lists your public repositories (own, member of, contributed to; archived
+  ones left out) to tick, with a filter. `R` on a row adds its repo or
   takes it out again; the details pane says whether it's included. From
   those repos the report gets your comments, reviews, issues and pull requests
   opened/closed/merged, releases, and commits per repo (with their headlines).
@@ -290,6 +297,38 @@ accounts = ["octocat"]
 notifications = true
 report_repos = ["octocat/dashboard", "SUSE/*"]
 ```
+
+## The viewer
+
+CVEs, git-fixes and GitHub items open in the dashboard's own viewer, coloured
+like tig's pager, with a cursor line:
+
+| Key | Action |
+|-----|--------|
+| ↑/↓ | scroll (shift: 10 lines at a time; ←/→ sideways) |
+| j/k | move the cursor |
+| space / b | page down / up |
+| g / G | top / bottom |
+| ) / ( | next / previous file |
+| } / { (or @) | next / previous hunk |
+| ] / [ | more / less context, like tig (commits only: GitHub serves PR diffs with 3 lines) |
+| / then n / N | search, next / previous match |
+| a | AI review |
+| tab | between the text and the question prompt |
+| o | open in the browser |
+| q / Esc | close |
+
+**AI review** (`a`, when an Ollama model is set) uses the backport model and its
+thinking/timeout settings. For an upstream kernel commit it explains what is
+fixed and how, judges whether the fix is right and complete, and what to expect
+when backporting; it can read the code in your upstream clone (at the commit and
+just before it, file history, other commits), read-only. A pull request gets a
+maintainer's review with a suggested reply; an issue a summary, likely cause and
+next steps. The review appears under the text, with a prompt for follow-up
+questions in the same conversation.
+
+The backport helper in the TUI uses it too (for an upstream commit with ]/[ and the AI review with
+code lookups). `dashboard backport` on the command line pipes patches into `viewer` (default `tig`).
 
 ## Backporting
 
@@ -362,9 +401,9 @@ dashboard backport -b SL-16.0 --refs "CVE-… bsc#…" 960c4a8069bf [more hashes
   Either way the patch being worked on is taken out of the worktree again.
   Commits already made in the run stay, and so does a patch you chose to
   keep for fixing by hand.
-- **view** pipes the patch into `viewer` (default `tig`, like `tig < patch`,
-  for syntax highlighting). The TUI suspends while it runs. With no viewer
-  installed, a built-in one is used.
+- **view** opens the patch in the dashboard's viewer (see "The viewer"), with
+  more or less context and an AI review on `a`. On the command line
+  (`dashboard backport`) it is piped into `viewer` (default `tig`).
 
 ### When a patch doesn't apply
 
@@ -471,6 +510,14 @@ then refresh with `r`.
 
 For OBS, `projects = [...]` adds every package in those projects (e.g. projects
 where you are a project-level maintainer).
+
+**Home projects** (`home = true`, the default; Settings → OBS → My home projects):
+`home:<user>` and all its subprojects are included too. Their packages show in
+the OBS tab with their builds, and the work in them goes into the report: your
+commits ("Created the package" for a new one, "Branched from …" for an
+`osc branch`). For packages OBS syncs from git (`<scmsync>`, e.g.
+src.opensuse.org) the report uses your commits in that repository instead,
+read from its public API, since OBS only mirrors them.
 
 The `[report]` section sets the header template, the output directory and the
 line width. Header placeholders: `{name}`, `{weeks}` ("week 48" / "weeks 46-48"),

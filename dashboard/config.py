@@ -52,6 +52,7 @@ web_url = "https://build.opensuse.org"
 # where you are listed as maintainer directly).
 projects = []
 check_builds = true
+home = true              # home:<user> and its subprojects too (packages synced from git: their commits)
 
 [github]
 # Through the gh CLI: log in once per account with `gh auth login`.
@@ -157,6 +158,7 @@ class ObsConfig:
     user: str = ""
     projects: list[str] = field(default_factory=list)
     check_builds: bool = True
+    home: bool = True  # home:<user> and its subprojects: their packages, and my work in them for the report
 
     @property
     def enabled(self) -> bool:
