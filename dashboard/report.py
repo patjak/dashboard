@@ -21,14 +21,14 @@ from pathlib import Path
 from dashboard import ai
 from dashboard.config import Config
 from dashboard.models import RATINGS, Activity, Item, JournalEntry, parse_time, excerpt
-from dashboard.sources import bugzilla, github, jira, kernel, obs
+from dashboard.sources import bugzilla, github, jira, kernel, localgit, obs
 from dashboard.store import Store
 
 DEFAULT_HEADER = "work report - {name} - {weeks}"
 # Sections in the report, most urgent first.
 SECTION_ORDER = tuple(reversed(RATINGS))
 ACTIVITY_SOURCES = {"bugzilla": bugzilla.activity, "jira": jira.activity, "obs": obs.activity,
-                    "github": github.activity}
+                    "github": github.activity, "git": localgit.activity}
 
 
 # Periods
@@ -144,6 +144,7 @@ class Entry:
     comments: list[str] = field(default_factory=list)  # my comments in full (for the AI)
     notes: list[str] = field(default_factory=list)  # my journal entries
     kernel: list[str] = field(default_factory=list)  # my kernel-source commits (only for the AI)
+    commits: list[str] = field(default_factory=list)  # subjects of my commits, e.g. in a git repo (only for the AI)
     ai_only: bool = False  # made from kernel-source history alone: dropped if the AI writes nothing
     description: str = ""  # written by the AI; replaces activity and notes
     first: datetime | None = None
@@ -193,6 +194,7 @@ def build_entries(activities: list[Activity], journal: list[JournalEntry], atten
     said: dict[str, list[tuple[str, str]]] = {}  # comments: (Commented/Reported, text)
     for act in sorted(activities, key=lambda a: parse_time(a.when) or datetime.min.replace(tzinfo=timezone.utc)):
         e = entry(act.key, act.ref, act.title, act.when)
+        e.commits += act.commits
         if act.detail:
             said.setdefault(act.key, []).append((act.text, act.detail))
             e.comments.append(act.detail)
@@ -383,7 +385,7 @@ async def describe_with_ai(config: Config, store: Store, entries: list[Entry],
     cached = cached_items(store)
     prompts = [
         (e.ref or e.title, ai.item_prompt(e.ref, e.title, e.rating, e.actions, e.notes,
-                                          item_context(store, e, cached), e.comments, e.kernel))
+                                          item_context(store, e, cached), e.comments, e.kernel, e.commits))
         for e in entries
     ]
     descriptions, errors = await ai.write_descriptions(config.ollama, prompts, progress)

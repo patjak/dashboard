@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from pathlib import Path
 
 from rich.text import Text
 from textual import work
@@ -12,7 +13,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
-    Button, Footer, Input, Label, OptionList, RadioButton, RadioSet, RichLog, SelectionList, Static, Switch,
+    Button, DirectoryTree, Footer, Input, Label, OptionList, RadioButton, RadioSet, RichLog, SelectionList, Static, Switch,
     TabbedContent, TabPane, TextArea,
 )
 from textual.widgets.selection_list import Selection
@@ -537,6 +538,9 @@ class SettingsScreen(Screen[bool]):
                             if (section.name, st.key) == ("github", "report_repos"):
                                 with Horizontal(classes="buttons"):
                                     yield Button("Choose repos…", id="pick-github-repos")
+                            if (section.name, st.key) == ("git", "repos"):
+                                with Horizontal(classes="buttons"):
+                                    yield Button("Add repository…", id="pick-git-repo")
                         yield Static("\n".join(notes[section.name]), classes="notes", id=f"notes-{section.name}")
                         with Horizontal(classes="buttons"):
                             if section.name in settings.TESTS:
@@ -564,6 +568,24 @@ class SettingsScreen(Screen[bool]):
             self.action_save()
         elif button_id == "pick-github-repos":
             self.pick_repos()
+        elif button_id == "pick-git-repo":
+            self.pick_git_repo()
+
+    def pick_git_repo(self) -> None:
+        """Add a local git repository to [git] repos, chosen in a directory tree."""
+        field = self.query_one("#git--repos", Input)
+
+        def chosen(path: str | None) -> None:
+            if not path:
+                return
+            repos = [r.strip() for r in field.value.split(",") if r.strip()]
+            resolved = {Path(r).expanduser().resolve() for r in repos}
+            if Path(path).expanduser().resolve() in resolved:
+                self.notify(f"{path} is already in the list", severity="warning")
+                return
+            field.value = ", ".join(repos + [path])
+
+        self.app.push_screen(GitRepoPicker(), chosen)
 
     def pick_repos(self) -> None:
         """Choose report_repos from a list of the accounts' repositories."""
@@ -627,6 +649,107 @@ class SettingsScreen(Screen[bool]):
                 self.dismiss(False)
 
         self.app.push_screen(ConfirmScreen("Close settings without saving?"), confirm)
+
+
+def is_git_repo(path: Path) -> bool:
+    """A working tree's top directory (.git is a directory, or a file in a worktree or submodule)."""
+    return (path / ".git").exists()
+
+
+def short_path(path: Path) -> str:
+    home = Path.home()
+    return f"~/{path.relative_to(home)}" if path.is_relative_to(home) and path != home else str(path)
+
+
+class RepoTree(DirectoryTree):
+    """Directories only (no hidden ones); git repositories are marked."""
+
+    def filter_paths(self, paths):
+        return [p for p in paths if not p.name.startswith(".") and p.is_dir()]
+
+    def render_label(self, node, base_style, style):
+        label = super().render_label(node, base_style, style)
+        path = node.data.path if node.data else None
+        if path is not None and is_git_repo(path):
+            label.append("  git", style="bold green")
+        return label
+
+
+class GitRepoPicker(ModalScreen[str | None]):
+    """Pick a directory that is a git repository: browse the tree, or type a path."""
+
+    SCOPED_CSS = False
+    DEFAULT_CSS = DIALOG_CSS + """
+    GitRepoPicker RepoTree {
+        height: 24;
+        margin-top: 1;
+    }
+    GitRepoPicker #git-path-state {
+        margin-top: 1;
+    }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel"), Binding("ctrl+s", "add", "Add", priority=True)]
+
+    def __init__(self, start: Path | None = None):
+        super().__init__()
+        self.start = start or Path.home()
+        self.current: Path | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label("Add a local git repository")
+            yield Input(placeholder="or type a path (Enter jumps there)", id="git-path", compact=True)
+            yield RepoTree(str(self.start), id="git-tree")
+            yield Static("", id="git-path-state")
+            yield Label("↑↓ move · Enter opens a directory · ctrl+s adds the highlighted repository · Esc cancels",
+                        classes="hint")
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="git-cancel")
+                yield Button("Add", variant="primary", id="git-add", disabled=True)
+
+    def on_mount(self) -> None:
+        self.query_one(RepoTree).focus()
+
+    def choose(self, path: Path | None) -> None:
+        """The candidate: Add is enabled only for a git repository."""
+        self.current = path
+        ok = path is not None and path.is_dir() and is_git_repo(path)
+        self.query_one("#git-add", Button).disabled = not ok
+        state = self.query_one("#git-path-state", Static)
+        if path is None:
+            state.update("")
+        elif ok:
+            state.update(Text(f"✓ {short_path(path)} is a git repository", style="green"))
+        else:
+            state.update(Text(f"✗ {short_path(path)} isn't a git repository (no .git)", style="dim"))
+
+    def on_tree_node_highlighted(self, event) -> None:
+        data = event.node.data
+        self.choose(data.path if data is not None else None)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        path = Path(event.value.strip()).expanduser()
+        if not path.is_dir():
+            self.query_one("#git-path-state", Static).update(Text(f"✗ {event.value} isn't a directory", style="red"))
+            return
+        tree = self.query_one(RepoTree)
+        tree.path = path.resolve()  # browse from there
+        tree.focus()
+        self.choose(path.resolve())
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.action_add() if event.button.id == "git-add" else self.action_cancel()
+
+    def action_add(self) -> None:
+        if self.current is not None and self.current.is_dir() and is_git_repo(self.current):
+            self.dismiss(short_path(self.current.resolve()))
+        else:
+            self.app.bell()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class RepoPicker(ModalScreen[list[str] | None]):

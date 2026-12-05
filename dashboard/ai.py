@@ -62,7 +62,8 @@ SCHEMA = {
 
 
 def item_prompt(ref: str, title: str, rating: str, activity: list[str], notes: list[str],
-                context: list[str], comments: list[str] = (), kernel: list[str] = ()) -> str:
+                context: list[str], comments: list[str] = (), kernel: list[str] = (),
+                commits: list[str] = ()) -> str:
     parts = [f"Item: {f'[{ref}] ' if ref else ''}{title}".rstrip(), f"Report status: {rating}"]
     if notes:
         parts.append("My notes on the work this period:\n" + "\n".join(f"- {n}" for n in notes))
@@ -72,6 +73,8 @@ def item_prompt(ref: str, title: str, rating: str, activity: list[str], notes: l
     if kernel:
         parts.append("My kernel-source commits this period (patch subject [branch (for-next = pushed, "
                      "waiting to be merged; merged = in the branch)]):\n" + "\n".join(f"- {k}" for k in kernel))
+    if commits:
+        parts.append("My commits this period (subjects, oldest first):\n" + "\n".join(f"- {c}" for c in commits))
     if activity:
         parts.append("Recorded activity this period:\n" + "\n".join(f"- {a}" for a in activity))
     if context:

@@ -19,7 +19,7 @@ from typing import get_origin, get_type_hints
 import httpx
 
 from dashboard.config import (
-    BugzillaConfig, GitHubConfig, JiraConfig, KernelConfig, MailConfig, ObsConfig, OllamaConfig, ReportConfig,
+    BugzillaConfig, GitConfig, GitHubConfig, JiraConfig, KernelConfig, MailConfig, ObsConfig, OllamaConfig, ReportConfig,
     _bugzillarc_key, _git_user, _oscrc_user,
 )
 
@@ -74,6 +74,13 @@ SECTIONS = (
                 "owner's repos. Work elsewhere is only shown in the tab. 'Choose repos…' lists yours to tick; R on the GitHub tab adds or "
                 "removes one."),
     ), help="Uses gh's stored logins. Private repositories are left out. Test checks each account's login."),
+    Section("git", "Git repos", GitConfig, (
+        Setting("repos", "Repositories", "Comma separated paths of local git repositories, e.g. ~/src/tool, "
+                "~/work/project. 'Add repository…' lets you pick one in a directory tree."),
+        Setting("emails", "More author emails", "Comma separated; your commits are found by each repository's "
+                "user.email, plus these"),
+    ), help="The Git tab shows each repository's branch, uncommitted changes and unpushed commits; your commits "
+            "in them (any branch) go into the weekly report. Test checks the paths."),
     Section("kernel", "CVEs", KernelConfig, (
         Setting("repo", "kernel-source checkout", "Where scripts/check-kernel-fix and your origin refs live"),
         Setting("user", "User", "users/<user>/<branch>/for-next. Leave empty to use git user.email."),
@@ -359,6 +366,15 @@ async def test_github(values: dict) -> str:
         raise TestFailed(str(exc)) from None
 
 
+async def test_git(values: dict) -> str:
+    from dashboard.sources import SourceError, localgit
+
+    try:
+        return await localgit.test(section_config(SECTION["git"], values))
+    except SourceError as exc:
+        raise TestFailed(str(exc)) from None
+
+
 async def test_kernel(values: dict) -> str:
     cfg = section_config(SECTION["kernel"], values)
     repo = cfg.path
@@ -422,6 +438,6 @@ async def test_mail(values: dict) -> str:
     return f"msmtp can send as {frm}: reached {server.rstrip(':')} (no mail was sent)"
 
 
-TESTS = {"bugzilla": test_bugzilla, "jira": test_jira, "obs": test_obs, "github": test_github, "kernel": test_kernel,
+TESTS = {"bugzilla": test_bugzilla, "jira": test_jira, "obs": test_obs, "github": test_github, "git": test_git, "kernel": test_kernel,
          "ollama": test_ollama, "mail": test_mail}
 

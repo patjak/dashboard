@@ -298,6 +298,32 @@ notifications = true
 report_repos = ["octocat/dashboard", "SUSE/*"]
 ```
 
+## Local git repositories
+
+Add the paths of local repositories in Settings (`S` → Git repos, comma
+separated), or with **Add repository…**: a directory tree where git
+repositories are marked, and only a git repository can be added (browse to
+it, or type a path and press Enter). The Git tab (`0`) has one row per repository:
+- the branch
+- uncommitted changes, and commits not pushed to (or not pulled from) its upstream
+- the last commit
+
+A path that isn't a repository gets the attention mark.
+
+- **Enter** opens the repository in the viewer: `git status`, the uncommitted
+  changes (`]`/`[` change their context) and the latest 15 commits. `a` reviews
+  the uncommitted work and suggests a commit message.
+- **Report:** your commits in the period, on any branch, per repository. The
+  report itself says how many ("5 commits"); their subjects go only to the AI
+  (ctrl+g), so it can say what the work was. They are found by each repository's
+  `user.email`, plus any emails under "More author emails".
+
+```toml
+[git]
+repos = ["~/src/dashboard", "~/work/tool"]
+emails = ["old.address@example.com"]
+```
+
 ## The viewer
 
 CVEs, git-fixes and GitHub items open in the dashboard's own viewer, coloured
@@ -531,7 +557,7 @@ so the dashboard shows data immediately and works offline.
 
 | Key   | Action                                   |
 |-------|------------------------------------------|
-| 1–9   | switch tab                               |
+| 1–9, 0 | switch tab                              |
 | r     | refresh all sources                      |
 | o / y | open in browser / copy URL               |
 | p     | pin / unpin (pinned rows go to Overview) |

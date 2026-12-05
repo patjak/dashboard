@@ -78,6 +78,7 @@ class Activity:
     when: str  # ISO 8601
     text: str  # e.g. "Commented", "Status: NEW -> IN_PROGRESS"
     detail: str = ""  # what I wrote, for comments (cleaned up by comment_text)
+    commits: list[str] = field(default_factory=list)  # commit subjects behind it: for the AI only
 
 
 COMMENT_LIMIT = 3000  # characters of one comment kept for the report's AI
@@ -126,6 +127,8 @@ def report_label(item: Item | Topic) -> tuple[str, str]:
         return "", item.title
     if item.source == "bugzilla":
         return f"Bug {item.id}", item.title
+    if item.source == "git":
+        return item.title, ""  # the repository's directory name, as in its activities
     if item.source == "obs" and item.kind == "package":
         return package_label(*item.id.split("/", 1))
     return item.id, item.title

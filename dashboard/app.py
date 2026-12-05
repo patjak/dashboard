@@ -25,7 +25,7 @@ from dashboard.screens import (
     BackportDialog, BackportScreen, ConfirmScreen, JournalScreen, NoteScreen, PasswordScreen, PeriodScreen,
     ReportScreen, SettingsScreen, TopicScreen, ViewScreen,
 )
-from dashboard.sources import SourceError, bugzilla, github, gitfixes, jira, kernel, obs
+from dashboard.sources import SourceError, bugzilla, github, gitfixes, jira, kernel, localgit, obs
 from dashboard.store import Store
 from dashboard.review import Subject
 from dashboard.viewer import ViewerScreen
@@ -36,8 +36,9 @@ SOURCES = {
     "jira": ("Jira", jira.fetch),
     "obs": ("OBS", obs.fetch),
     "github": ("GitHub", github.fetch),
+    "git": ("Git", localgit.fetch),
 }
-LATE_TABS = ("github",)  # sources whose tab comes after the kernel tabs (keeps 1-8 as they were)
+LATE_TABS = ("github", "git")  # sources whose tab comes after the kernel tabs (keeps 1-8 as they were)
 AUTO_REFRESH_SECONDS = 15 * 60
 # The CVE check fetches kernel-source and is heavier, so it follows Bugzilla
 # refreshes at most this often (or on demand with "c").
@@ -50,6 +51,7 @@ DISABLED_HINTS = {
     "bugzilla": "Press S and set your email and API key (or keep the key in ~/.bugzillarc).",
     "jira": "Press S and set a Jira personal access token (or export JIRA_TOKEN).",
     "obs": "Press S and set your OBS user, or configure osc.",
+    "git": "Press S, Git repos, and add the paths of your local repositories.",
     "github": "Press S, GitHub, and add your GitHub account(s); log in to each once with `gh auth login`.",
 }
 
@@ -159,6 +161,7 @@ class Dashboard(App):
         Binding("7", "tab('journal')", "Journal", show=False),
         Binding("8", "tab('gitfixes')", "Git-fixes", show=False),
         Binding("9", "tab('github')", "GitHub", show=False),
+        Binding("0", "tab('git')", "Git", show=False),
     ]
     MAIN_ACTIONS = {b.action.split("(")[0] for b in BINDINGS}
 
@@ -248,7 +251,9 @@ class Dashboard(App):
             table.zebra_stripes = True
         self.table("overview").add_columns(" ", "Source", "ID", "Status", "Deadline", "Title", "Updated")
         for name in SOURCES:
-            self.table(name).add_columns(" ", "ID", "Type" if name == "github" else "Pri", "Status", "Title", "Updated")
+            third = {"github": "Type", "git": "Branch"}.get(name, "Pri")
+            self.table(name).add_columns(" ", "Repository" if name == "git" else "ID", third, "Status", "Title",
+                                         "Updated")
         self.table("cves").add_columns(" ", "CVE", "Bug", "CVSS", "Deadline", "Branches", "Title")
         self.table("topics").add_columns(" ", "#", "Status", "Title", "Updated")
         self.table("journal").add_columns("When", "Rating", "Item", "Text")
@@ -698,6 +703,9 @@ class Dashboard(App):
             else:
                 self.notify(f"No upstream commit known for {item.id} (check-kernel-fix hasn't named one).",
                             severity="warning")
+        elif item.source == "git":
+            path = Path(item.extra["path"])
+            self.view_commit(item, [], localgit.show(path), remake=lambda context: localgit.show(path, context))
         elif item.source == "github":
             repo, _, number = item.id.partition("#")
             if number.isdigit() and item.extra.get("accounts"):
@@ -706,15 +714,17 @@ class Dashboard(App):
                 self.open_url(item.url)
 
     @work(group="view-commit", exclusive=True, exit_on_error=False)
-    async def view_commit(self, item: Item, shas: list[str], text=None) -> None:
+    async def view_commit(self, item: Item, shas: list[str], text=None, remake=None) -> None:
         """Upstream commits, or ``text`` (an awaitable), in the viewer (with an AI review on a)."""
         try:
             text = await text if text is not None else await kernel.show(self.config.kernel, *shas)
         except SourceError as exc:
             self.notify(str(exc), title=f"Can't show {item.id}", severity="error")
             return
-        title = item.title if item.id in item.title else f"{item.id}: {item.title}"
-        if item.source == "github":
+        title = item.id if item.source == "git" else item.title if item.id in item.title else f"{item.id}: {item.title}"
+        if item.source == "git":
+            subject = Subject("git", title, text)
+        elif item.source == "github":
             subject = Subject("pr" if text.startswith("Pull request") else "issue", title, text,
                               [line for line in item.detail.splitlines() if line.strip()])
         else:  # an upstream kernel commit: the AI may look at the code around it
@@ -722,8 +732,8 @@ class Dashboard(App):
             background = [line for line in item.detail.splitlines() if line.strip()][:60]
             subject = Subject("kernel", title, text, background, sha=shas[0] if shas else "",
                               linux=linux if linux.name and (linux / ".git").exists() else None)
-        remake = None if item.source == "github" else (
-            lambda context: kernel.show(self.config.kernel, *shas, context=context))
+        if remake is None and item.source != "github":
+            remake = lambda context: kernel.show(self.config.kernel, *shas, context=context)  # noqa: E731
         self.push_screen(ViewerScreen(title, subject, self.config.ollama, item.url, remake,
                                       no_context="GitHub serves pull request diffs with 3 lines of context."))
 

@@ -62,6 +62,11 @@ notifications = true     # list unread notifications too
 # for all of an owner's. Everything else is only shown in the GitHub tab.
 report_repos = []
 
+[git]
+# Local git repositories (the Git tab, and my commits in them for the report).
+repos = []               # paths, e.g. ["~/src/dashboard", "~/work/tool"]
+emails = []              # more author emails of mine; each repo's user.email is always used
+
 [kernel]
 # CVE backport tracking in a kernel-source checkout. For each CVE in a bug
 # assigned to me: "pushed" once it is in origin/users/<user>/<branch>/for-next,
@@ -177,6 +182,16 @@ class GitHubConfig:
 
 
 @dataclass
+class GitConfig:
+    repos: list[str] = field(default_factory=list)  # paths of local git repositories
+    emails: list[str] = field(default_factory=list)  # author emails besides each repo's user.email
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.repos)
+
+
+@dataclass
 class KernelConfig:
     repo: str = "~/suse/kernel/kernel-source"
     user: str = ""
@@ -276,6 +291,7 @@ class Config:
     kernel: KernelConfig = field(default_factory=KernelConfig)
     mail: MailConfig = field(default_factory=MailConfig)
     github: GitHubConfig = field(default_factory=GitHubConfig)
+    git: GitConfig = field(default_factory=GitConfig)
     path: Path = CONFIG_PATH
     problems: list[str] = field(default_factory=list)  # what was wrong in the file; defaults were used
 
@@ -379,8 +395,9 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     kernel = _section(data, KernelConfig, "kernel", problems)
     mail = _section(data, MailConfig, "mail", problems)
     github = _section(data, GitHubConfig, "github", problems)
+    git = _section(data, GitConfig, "git", problems)
     if not kernel.user and (kernel.path / ".git").exists():
         kernel.user = _git_user(kernel.path)
 
-    return Config(bugzilla=bz, jira=jira, obs=obs, report=report, ollama=ollama, kernel=kernel, mail=mail, github=github,
+    return Config(bugzilla=bz, jira=jira, obs=obs, report=report, ollama=ollama, kernel=kernel, mail=mail, github=github, git=git,
                   path=path, problems=problems)

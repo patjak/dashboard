@@ -49,6 +49,14 @@ You help the maintainer of a GitHub project with an issue. Write in Markdown, co
 4. **Next steps** and a short, friendly reply the maintainer could post.
 Use only what the issue shows; don't invent."""
 
+GIT_PROMPT = """\
+You review the work in a local git repository for its author: its status, the uncommitted changes and \
+the latest commits. Write in Markdown, concise:
+1. **Summary**: what the uncommitted changes (and the recent commits) do.
+2. **Problems**: bugs, leftovers (debug code, TODOs), missing error handling or tests, with file and line.
+3. **Before committing**: what to fix or check, and a suggested commit message for the uncommitted changes.
+Use only what is shown; say what you can't judge from it."""
+
 TEXT_LIMIT = 120_000  # characters of the viewed text sent along (a huge diff is cut)
 READ_LIMIT = 300  # lines per read_file
 LOOKUPS = 15  # tool calls for the review; follow-up questions get a few more each
@@ -175,7 +183,7 @@ class Review:
         self.subject = subject
         self.log = log
         self.transport = transport
-        system = {"kernel": KERNEL_PROMPT, "pr": PR_PROMPT}.get(subject.kind, ISSUE_PROMPT)
+        system = {"kernel": KERNEL_PROMPT, "pr": PR_PROMPT, "git": GIT_PROMPT}.get(subject.kind, ISSUE_PROMPT)
         self.messages = [{"role": "system", "content": system}, {"role": "user", "content": first_message(subject)}]
         self.tools = UpstreamTools(subject.linux, subject.sha) if subject.sha and subject.linux else None
         self.num_ctx = 0
