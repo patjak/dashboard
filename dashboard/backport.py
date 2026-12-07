@@ -88,6 +88,9 @@ class Outcome:
     detail: str = ""
 
 
+FUZZ = 2  # patch(1)'s default: how much context may differ for "refresh with fuzz"
+
+
 @dataclass
 class ApplyCheck:
     applies: bool  # the whole series applies with the new patch
@@ -463,7 +466,7 @@ class Backporter:
         await run(self.worktree, "git", "restore", "series.conf")
 
     async def sequence(self, stop_before: str = "", rapid: bool = False,
-                       into: Path | None = None) -> tuple[int, str, Path | None]:
+                       into: Path | None = None, fuzz: int = 0) -> tuple[int, str, Path | None]:
         """Run sequence-patch (--rapid or --fast) into the scratch dir (or ``into``); returns (code, output, tree)."""
         into = into or self.scratch
         into.mkdir(parents=True, exist_ok=True)
@@ -472,6 +475,8 @@ class Backporter:
             if old.is_dir() and not old.name.endswith(".orig"):
                 shutil.rmtree(old, ignore_errors=True)
         args = ["./scripts/sequence-patch", "--rapid" if rapid else "--fast", f"--dir={into}"]
+        if fuzz:
+            args.append(f"--fuzz={fuzz}")
         if stop_before:
             args.append(stop_before)
         code, out = await run(self.worktree, *args, timeout=1800)
@@ -507,7 +512,8 @@ class Backporter:
         if code != 0 or tree is None:
             return ApplyCheck(False, False, ["The series doesn't apply even without this patch:", *out.splitlines()[-5:]])
         # --force: never treat the patch as reversed, so an already applied one shows as FAILED.
-        code, out = await run(tree, "patch", "-p1", "--dry-run", "--force", "-i", str(self.worktree / patch))
+        # -F0: no fuzz, as sequence-patch (patch(1) would allow 2 and call a patch that needs fuzz fine).
+        code, out = await run(tree, "patch", "-p1", "--dry-run", "--force", "-F0", "-i", str(self.worktree / patch))
         hunks = [line for line in out.splitlines() if "FAILED" in line or "succeeded" in line
                  or line.startswith(("checking file", "Reversed"))]
         if code != 0:
@@ -523,6 +529,74 @@ class Backporter:
             failed = [line for line in log.read_text(errors="replace").splitlines() if "FAILED" in line]
         return ApplyCheck(False, True, ["The patch applies, but a later patch then fails (needs a refresh):",
                                         *(failed or out.splitlines()[-5:])])
+
+    async def applies_with_fuzz(self, name: str) -> bool:
+        """Does the patch, which fails as it is, apply with fuzz (only its context differs)?"""
+        patch = f"patches.suse/{name}"
+        if self.cfg.rapid and shutil.which("rapidquilt"):
+            code, out, _ = await self.sequence(rapid=True, fuzz=FUZZ)
+            return code == 0 or (bool(re.search(r"^Patch \S+ FAILED", out, re.M))
+                                 and not re.search(rf"^Patch {re.escape(patch)} FAILED", out, re.M))
+        code, out, tree = await self.sequence(stop_before=patch)
+        if code != 0 or tree is None:
+            return False
+        code, _ = await run(tree, "patch", "-p1", "--dry-run", "--force", f"-F{FUZZ}", "-i", str(self.worktree / patch))
+        return code == 0
+
+    async def refreshed_patch(self, name: str) -> tuple[str, list[str]]:
+        """The patch made again from what applying it with fuzz does: (new text, patch(1)'s fuzz/offset lines).
+
+        The tree is sequenced up to the patches before it; the files it touches are saved, the patch is
+        applied with fuzz, and git diff of before and after replaces the old diff (the header stays).
+        """
+        from dashboard.backport_ai import split_patch
+
+        patch = f"patches.suse/{name}"
+        path = self.worktree / patch
+        text = path.read_text(errors="replace")
+        header, _ = split_patch(text)
+        paths = sorted({p for m in re.finditer(r"^diff --git a/(\S+) b/(\S+)", text, re.M) for p in m.groups()})
+        code, out, tree = await self.sequence(stop_before=patch)
+        if code != 0 or tree is None:
+            raise BackportError(f"the patches before it don't apply: {out.strip().splitlines()[-1:] or code}")
+        root = self.scratch / "fuzz-refresh"
+        shutil.rmtree(root, ignore_errors=True)
+
+        def snapshot(side: str) -> None:
+            (root / side).mkdir(parents=True, exist_ok=True)
+            for p in paths:
+                if (tree / p).is_file():
+                    (root / side / p).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(tree / p, root / side / p)
+
+        snapshot("a")
+        code, out = await run(tree, "patch", "-p1", f"-F{FUZZ}", "--force", "--no-backup-if-mismatch", "-i", str(path))
+        if code != 0:
+            raise BackportError("it doesn't apply even with fuzz: "
+                                + "; ".join(line for line in out.splitlines() if "FAILED" in line)[:300])
+        snapshot("b")
+        code, diff = await run(root, "git", "diff", "--no-index", "--no-color", "--no-ext-diff", "--src-prefix=",
+                               "--dst-prefix=", "a", "b")
+        if code not in (0, 1) or not diff.strip():
+            raise BackportError(f"git diff of the result failed: {diff.strip()[-200:] or 'no changes'}")
+        fuzzed = [line for line in out.splitlines() if "fuzz" in line or "offset" in line]
+        return header + diff, fuzzed
+
+    async def fuzz_refresh(self, name: str, sha: str, subject: str) -> Outcome | None:
+        """Refresh the patch's context (it applies with fuzz), then check, compile and offer to commit it."""
+        path = self.worktree / "patches.suse" / name
+        original = path.read_text(errors="replace")
+        self.ui.log("  refreshing it: applying it with fuzz after the patches before it, and making it again…", "dim")
+        try:
+            text, fuzzed = await self.refreshed_patch(name)
+        except BackportError as exc:
+            self.ui.log(f"  Couldn't refresh it: {exc}", "bold red")
+            return None
+        for line in fuzzed:
+            self.ui.log(f"    {line}", "yellow")
+        path.write_text(text)
+        return await self.hand_edit(name, sha, subject, original, note="context refreshed with fuzz",
+                                    edit_first=False, who="The refreshed patch")
 
     async def find_alt_commit(self, sha: str, subject: str) -> tuple[str, str] | None:
         """An existing patch with the same subject and identical diff: (its file, its Git-commit)."""
@@ -758,12 +832,19 @@ class Backporter:
                        ("b", "blacklist"), ("s", "skip"), ("a", "abort")]
             default = "e"
             if not check.own_ok and not self.assume_yes:
+                fuzzy = await self.applies_with_fuzz(name)
+                if fuzzy:
+                    self.ui.log("  It applies with fuzz: only its context differs, so refreshing it should do.",
+                                "yellow")
                 helper = await self.helper_for(name, sha, check.report)
                 if helper and helper["missing"]:
                     choices.insert(0, ("p", "backport prerequisites first"))
                     default = "p"
                 if helper and self.ollama and self.ollama.assistant_model:
                     choices.insert(1 if helper["missing"] else 0, ("i", "AI adapt"))
+                if fuzzy:  # only the context differs: that beats prerequisites found from the context
+                    choices.insert(0, ("f", "refresh with fuzz"))
+                    default = "f"
 
         while True:
             if self.assume_yes:
@@ -779,6 +860,11 @@ class Backporter:
                 if outcome:
                     return outcome
                 continue  # edits discarded: back to the menu
+            if key == "f":
+                outcome = await self.fuzz_refresh(name, sha, subject)
+                if outcome:
+                    return outcome
+                continue  # discarded or failed: back to the menu
             if key == "i":
                 previous = ("The upstream patch applies but doesn't compile:\n" + "\n".join(compile_errors)
                             if compile_errors else "")
@@ -973,24 +1059,28 @@ class Backporter:
             return None
 
     async def hand_edit(self, name: str, sha: str, subject: str, original: str,
-                        note: str = "") -> Outcome | None:
+                        note: str = "", edit_first: bool = True, who: str = "Your version") -> Outcome | None:
         """Edit the patch in the user's editor, check it again, and commit it, keep it or discard the edits.
 
+        ``edit_first=False``: the patch was already changed (e.g. refreshed); check it before any editing.
         Returns the outcome, or None when the edits were discarded (``original`` is back).
         """
         path = self.worktree / "patches.suse" / name
+        edit = edit_first
         while True:
-            self.ui.log(f"  editing patches.suse/{name}…", "dim")
-            if not await self.ui.edit(path):
+            if edit:
+                self.ui.log(f"  editing patches.suse/{name}…", "dim")
+            if edit and not await self.ui.edit(path):
                 self.ui.log("  No editor could be started: set editor in Settings (S), or $EDITOR.", "bold red")
                 return Outcome(sha, subject, "kept", f"patches.suse/{name} is in series.conf in {self.worktree}; "
                                "fix it, then commit with ./scripts/log")
+            edit = True  # "edit again" opens the editor
             check = await self.check_applies(name)
             for line in check.report:
                 self.ui.log(f"    {line}", "green" if check.applies else "red" if "FAILED" in line else "")
             errors: list[str] = []
             if check.applies:
-                self.ui.log("  Your version applies.", "green")
+                self.ui.log(f"  {who} applies.", "green")
                 if self.cfg.compile:
                     from dashboard.backport_ai import split_patch
 
@@ -1000,13 +1090,14 @@ class Backporter:
                     for line in errors:
                         self.ui.log(f"    {line}", "red")
             else:
-                self.ui.log("  Your version doesn't apply yet.", "bold red")
+                self.ui.log(f"  {who} doesn't apply yet.", "bold red")
             good = check.applies and not errors
             choices = ([("c", "commit" if good else "commit anyway")] if check.applies else []) + [
-                ("e", "edit again"), ("v", "view"), ("k", "keep in the worktree for later"),
-                ("d", "discard my edits")]
+                ("e", "edit again" if edit_first else "edit by hand"), ("v", "view"),
+                ("k", "keep in the worktree for later"), ("d", "discard my edits" if edit_first else "discard it")]
             while True:
-                key = await self.ask(f"{sha[:12]} edited by hand", choices, "c" if good else "e")
+                key = await self.ask(f"{sha[:12]} {'edited by hand' if edit_first else note}", choices,
+                                     "c" if good else "e")
                 if key != "v":
                     break
                 await self.view(sha, name)
@@ -1017,13 +1108,13 @@ class Backporter:
                     await self.commit_patch(name)
                 except BackportError as exc:
                     return Outcome(sha, subject, "kept", f"commit failed, left in the worktree: {exc}")
-                return Outcome(sha, subject, "committed",
-                               f"patches.suse/{name}, edited by hand" + (f" ({note})" if note else ""))
+                how = "edited by hand" + (f" ({note})" if note else "") if edit_first else note
+                return Outcome(sha, subject, "committed", f"patches.suse/{name}, {how}")
             if key == "k":
                 return Outcome(sha, subject, "kept", f"patches.suse/{name} is in series.conf in {self.worktree}; "
                                "fix it, then commit with ./scripts/log")
             path.write_text(original)
-            self.ui.log("  Your edits were discarded.", "yellow")
+            self.ui.log("  Your edits were discarded." if edit_first else f"  {who} was discarded.", "yellow")
             return None
 
     async def side_by_side(self, ws, sha: str, patch_path: Path) -> None:

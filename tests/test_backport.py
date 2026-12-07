@@ -84,14 +84,15 @@ OLD5 = "bar line five, the old way\n"  # how v6.12 (and so SUSE) has line 5
 # Applies the series with patch(1). With --rapid it reports failures the way
 # rapidquilt does ("Patch <name> FAILED" plus indented details).
 SEQUENCE_PATCH = """#!/bin/sh
-dir=; stop=; rapid=
-for a; do case "$a" in --fast) ;; --rapid) rapid=1 ;; --dir=*) dir="${a#--dir=}" ;; *) stop="$a" ;; esac; done
+dir=; stop=; rapid=; fuzz=0
+for a; do case "$a" in --fast) ;; --rapid) rapid=1 ;; --dir=*) dir="${a#--dir=}" ;; --fuzz=*) fuzz="${a#--fuzz=}" ;;
+  *) stop="$a" ;; esac; done
 here=$(pwd); tree="$dir/linux-6.12-test"; log="$dir/patch-6.12.log"
 [ -n "$SLOW_SEQUENCE" ] && sleep 31.5  # for the abort test: a step that takes long
 rm -rf "$tree"; mkdir -p "$tree"; cp -r vanilla/. "$tree/"; : > "$log"
 for p in $(grep -E '^[[:space:]]+patches' series.conf | tr -d ' \\t'); do
   [ "$p" = "$stop" ] && break
-  patch -d "$tree" -p1 -s --force < "$here/$p" >> "$log" 2>&1 || {
+  patch -d "$tree" -p1 -s --force -F"$fuzz" < "$here/$p" >> "$log" 2>&1 || {
     if [ -n "$rapid" ]; then
       echo "Patch $p FAILED"; echo "  File $(grep -m1 '^+++ b/' "$here/$p" | cut -c7-) FAILED"; echo "    Hunk #1: FAILED"
     else
@@ -1093,3 +1094,34 @@ def test_editor_command(monkeypatch, tmp_path):
     assert backport.editor_command("", f)[-1] == str(f)
     assert backport.editor_command("sh -c 'true' {file}", f) == ["sh", "-c", "true", str(f)]
     assert backport.editor_command("no-such-editor", f) is None
+
+
+def test_refresh_a_patch_that_applies_with_fuzz(world):
+    linux = Path(world["cfg"].linux_git)
+    # Upstream changed line 15 (SUSE didn't take that); the fix changes line 17, so line 15 is in its context.
+    commit_file(linux, "drivers/foo.c", FOO.replace("line 10\n", "line 10 fixed\n").replace("line 15\n", "line 15 upstream\n"),
+                "foo: reword line 15")
+    fix = commit_file(linux, "drivers/foo.c", FOO.replace("line 10\n", "line 10 fixed\n")
+                      .replace("line 15\n", "line 15 upstream\n").replace("line 17\n", "line 17 fixed\n"),
+                      "foo: fix line 17")
+    git(linux, "tag", "v7.2-rc1")
+    porter, ui, outcomes = run_backport(world, [fix], ["f", "c"])
+    assert ui.questions[0][1][0] == "f"  # offered first
+    assert any("applies with fuzz" in line for line in ui.lines)
+    assert ui.questions[1][0].endswith("context refreshed with fuzz") and ui.questions[1][1][0] == "c"
+    assert [(o.result, o.detail) for o in outcomes] == [
+        ("committed", "patches.suse/foo-fix-line-17.patch, context refreshed with fuzz")]
+    patch = (porter.worktree / "patches.suse" / "foo-fix-line-17.patch").read_text()
+    assert f"Git-commit: {fix}\nPatch-mainline: v7.2-rc1\nReferences: CVE-2026-1 bsc#42\n" in patch  # header kept
+    assert "Subject: foo: fix line 17\n" in patch and "Acked-by: Me <me@suse.de>\n---\n" in patch
+    assert " line 15\n" in patch and "line 15 upstream" not in patch  # SUSE's context now
+    assert "-line 17\n+line 17 fixed\n" in patch
+    assert "diff --git a/drivers/foo.c b/drivers/foo.c" in patch and "--- a/drivers/foo.c" in patch
+    assert git(porter.worktree, "status", "--porcelain") == ""
+    # It applies as it is now: the series' strict check passes.
+    assert asyncio.run(porter.check_applies("foo-fix-line-17.patch")).applies
+
+
+def test_refresh_is_not_offered_for_a_real_conflict(world):
+    _, ui, outcomes = run_backport(world, [world["b"]], ["s"])
+    assert "f" not in ui.questions[0][1] and outcomes[0].result == "skipped"

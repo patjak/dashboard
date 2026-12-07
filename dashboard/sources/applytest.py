@@ -30,9 +30,22 @@ async def clean_checkout(cfg: KernelConfig) -> bool:
     return not (await run(cfg, "git", "status", "--porcelain", "--untracked-files=no")).strip()
 
 
+FUZZ = 2  # patch(1)'s default
+
+
+async def dry_run(cfg: KernelConfig, vanilla: Path, tree: Path, fuzz: int = 0) -> tuple[int, list[str]]:
+    """rapidquilt over the whole series, nothing written: (exit code, patches that failed)."""
+    code, out, err = await run_full(cfg, "rapidquilt", "push", "--all", "--dry-run", "--quiet", "--color", "never",
+                                    "--fuzz", str(fuzz), "--directory", str(vanilla), "--patch-directory", str(tree),
+                                    timeout=TIMEOUT)
+    return code, re.findall(r"^Patch (\S+) FAILED", out + "\n" + err, re.M)
+
+
 async def try_commits(cfg: KernelConfig, base: str, shas: list[str], scratch: str = "applytest",
                       progress=lambda done: None) -> dict[str, str]:
-    """{sha: "clean" | "conflicts" | "breaks" | ""} for upstream ``shas`` on kernel-source commit ``base``."""
+    """{sha: "clean" | "fuzz" | "conflicts" | "breaks" | ""} for upstream ``shas`` on kernel-source commit ``base``.
+
+    fuzz: doesn't apply as it is, but does with fuzz (only its context needs refreshing)."""
     linux = str(cfg.linux_path)
     top = scratch_root(cfg) / scratch
     tree, out_dir = top / "kernel-source", top / "tree"
@@ -92,10 +105,15 @@ async def try_commits(cfg: KernelConfig, base: str, shas: list[str], scratch: st
                 continue
             at = place[name]
             (vanilla / "series").write_text("\n".join([*series[:at], name, *series[at:]]) + "\n")
-            code, out, err = await run_full(cfg, "rapidquilt", "push", "--all", "--dry-run", "--quiet", "--color", "never",
-                                            "--directory", str(vanilla), "--patch-directory", str(tree), timeout=TIMEOUT)
-            failed = re.findall(r"^Patch (\S+) FAILED", out + "\n" + err, re.M)
-            results[sha] = "clean" if code == 0 else "conflicts" if name in failed else "breaks" if failed else ""
+            code, failed = await dry_run(cfg, vanilla, tree)
+            if code == 0:
+                results[sha] = "clean"
+            elif name in failed:
+                # Not as it is (the series needs fuzz 0): would it with fuzz, i.e. a context refresh away?
+                code, failed = await dry_run(cfg, vanilla, tree, fuzz=FUZZ)
+                results[sha] = "fuzz" if code == 0 else "conflicts" if name in failed or not failed else "breaks"
+            else:
+                results[sha] = "breaks" if failed else ""
     finally:
         await clean_up()
     return results

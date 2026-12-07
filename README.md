@@ -174,7 +174,7 @@ at most hourly. `c` checks now and re-runs the script.
 
 **Does it apply?** Each branch that still needs the fix also shows whether the
 upstream commit from `check-kernel-fix` applies there, e.g. `SL-16.1 needed
-(conflicts)`: `clean`, `conflicts` or `breaks`, the same test as on the
+(conflicts)`: `clean`, `fuzz`, `conflicts` or `breaks`, the same test as on the
 Git-fixes tab (below). It's tried during the CVE check, only when your
 kernel-source checkout has no uncommitted changes. A result is kept while the
 branch doesn't move, and for `refresh_hours` after it does. Nothing is shown
@@ -241,8 +241,10 @@ upstream clone (`linux_git` or `$LINUX_GIT`).
   out. The upstream clone is fetched first (remote refs only).
   While it runs, a line above the list shows the progress and the tab title ⟳.
 - **Applies:** whether the fix applies to the branch on its own, at its sorted place
-  in `series.conf`: `clean`, `conflicts` (needs adapting), `breaks` (applies, but a
-  later patch then fails) or `?` (not checked). It's only tried when your
+  in `series.conf`: `clean`, `fuzz` (not as it is, since the series allows no
+  fuzz, but with fuzz 2: only its context needs refreshing, which the backport
+  helper can do), `conflicts` (needs adapting), `breaks` (applies, but a later
+  patch then fails) or `?` (not checked). It's only tried when your
   kernel-source checkout has no uncommitted changes, in a temporary worktree in
   `scratch_dir` (about 2 GB, removed afterwards). Needs `rapidquilt`. Results are
   kept until the branch moves.
@@ -252,7 +254,7 @@ upstream clone (`linux_git` or `$LINUX_GIT`).
   `suse-get-maintainers`. The line above the list has them all with their number
   of fixes: `g` shows the next one, `G` the previous, or click one. "All" shows
   everything.
-- **Filter** with `/`: words, a category, a branch, `:clean`, `:conflicts`,
+- **Filter** with `/`: words, a category, a branch, `:clean`, `:fuzz`, `:conflicts`,
   `:breaks`, `:stable` (tagged for stable) or `:hidden`. Enter or Esc goes back to the list.
 - **View** with Enter or a double click: the upstream commit opens in the viewer
   (see below).
@@ -442,8 +444,15 @@ dashboard backport -b SL-16.0 --refs "CVE-… bsc#…" 960c4a8069bf [more hashes
 
 ### When a patch doesn't apply
 
-The failure menu has two extra helpers:
+The failure menu has three extra helpers:
 
+- **(f) refresh with fuzz.** Offered, and the default, when the patch doesn't
+  apply as it is (the series allows no fuzz) but does with fuzz 2: only its
+  context differs. The tree is sequenced up to the patches before it, the patch
+  is applied with fuzz, and it is made again from the result (`git diff` of the
+  touched files), keeping its header. The refreshed patch is checked and built
+  like one edited by hand, then you commit, edit, view, keep or discard it. The
+  log shows patch(1)'s "succeeded with fuzz" lines.
 - **(p) backport prerequisites first.** No AI involved. The helper looks for
   upstream commits since the base kernel that the patch needs. Missing ones are
   listed, each with its reason. This choice queues them, oldest first, before

@@ -71,9 +71,13 @@ def world(tmp_path, monkeypatch):
         f"other@suse.de;{shas[2]};patches.suse/x.patch;net: theirs\nEND\n")
     (tools / "suse-get-maintainers").write_text(
         f"#!/bin/sh\necho '{shas[0]},\"COMPUTE ACCELERATION\",a@suse.com,b@suse.com'\n")
-    (tools / "rapidquilt").write_text(  # "Fix two" conflicts; logs the series it was given
-        "#!/bin/sh\nwhile [ $# -gt 0 ]; do case $1 in --directory) d=$2;; --patch-directory) p=$2;; esac; shift; done\n"
-        f"paste -sd' ' $d/series >> {tmp_path}/series.log\nf=$(grep git-fix $d/series)\n"
+    (tools / "rapidquilt").write_text(  # "Fix two" conflicts (with fuzz too, unless fuzzy-ok exists)
+        "#!/bin/sh\nz=0\nwhile [ $# -gt 0 ]; do case $1 in --directory) d=$2;; --patch-directory) p=$2;; "
+        "--fuzz) z=$2;; esac; shift; done\n"
+        # strict runs go to series.log, runs with fuzz to fuzz.log
+        f"if [ $z = 0 ]; then paste -sd' ' $d/series >> {tmp_path}/series.log; "
+        f"else paste -sd' ' $d/series >> {tmp_path}/fuzz.log; fi\nf=$(grep git-fix $d/series)\n"
+        f"[ $z != 0 ] && [ -e {tmp_path}/fuzzy-ok ] && exit 0\n"
         "grep -q 'Fix two' $p/$f && { echo \"Patch $f FAILED\"; exit 1; }\nexit 0\n")
     for tool in tools.iterdir():
         tool.chmod(0o755)
@@ -494,3 +498,15 @@ def test_enter_on_a_cve_views_its_commit(monkeypatch, tmp_path):
             assert len(shown) == 1  # nothing known: a warning instead
 
     asyncio.run(run())
+
+
+def test_a_fix_that_applies_with_fuzz(world, tmp_path):
+    cfg, store, shas = world["cfg"], world["store"], world["shas"]
+    cfg.gitfix_branches = ["SL-16.1"]
+    (tmp_path / "fuzzy-ok").touch()  # "Fix two" fails as it is, but applies with fuzz
+    assert asyncio.run(gitfixes.check(cfg, store)) == []
+    found = {i.extra["sha"]: i.extra["apply"]["SL-16.1"] for i in gitfixes.combine(cfg, store, {})}
+    assert found == {shas[0]: "clean", shas[1]: "fuzz"}
+    assert (tmp_path / "fuzz.log").read_text().count("\n") == 1  # only the one that failed was tried again
+    item = next(i for i in gitfixes.combine(cfg, store, {}) if i.extra["sha"] == shas[1])
+    assert gitfixes.matches(item, ":fuzz") and "applies with fuzz" in item.detail

@@ -247,7 +247,7 @@ def category(item: Item) -> str:
 
 def matches(item: Item, query: str) -> bool:
     """Every word must occur in the hash, subject, branches or patch names. ":stable" keeps fixes
-    tagged for stable, ":clean", ":conflicts" and ":breaks" go by whether they apply, and ":hidden"
+    tagged for stable, ":clean", ":fuzz", ":conflicts" and ":breaks" go by whether they apply, and ":hidden"
     shows the hidden ones (left out otherwise)."""
     words = query.lower().split()
     if any(f":{result}" in words and result not in item.extra["apply"].values() for result in APPLIES if result):

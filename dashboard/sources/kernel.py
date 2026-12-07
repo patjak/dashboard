@@ -281,9 +281,10 @@ async def merged_date(cfg: KernelConfig, commit: str, branch_ref: str) -> str:
 
 STATE_ORDER = ("needed", "maybe", "pushed", "merged")
 # Does the upstream commit apply to the branch? (dashboard.sources.applytest; "" = not tried)
-APPLIES = {"clean": "applies cleanly", "conflicts": "doesn't apply as it is",
+APPLIES = {"clean": "applies cleanly", "fuzz": "applies with fuzz (its context needs refreshing)",
+           "conflicts": "doesn't apply as it is",
            "breaks": "applies, but a later patch in the series then fails", "": "not checked"}
-APPLIES_STYLES = {"clean": "green", "conflicts": "red", "breaks": "yellow", "": "dim"}
+APPLIES_STYLES = {"clean": "green", "fuzz": "yellow", "conflicts": "red", "breaks": "yellow", "": "dim"}
 APPLY_FIELDS = ("applies", "applies_commit", "applies_base", "applies_at")
 
 
