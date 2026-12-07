@@ -383,6 +383,10 @@ dashboard backport -b SL-16.0 --refs "CVE-… bsc#…" 960c4a8069bf [more hashes
   (`worktree_dir`). It is created from `origin/<branch>`, or rebased onto it
   when it fell behind. Your own checkout is never touched. The run refuses
   to start if the worktree has uncommitted changes.
+- When rebasing, local commits whose change is already in `origin/<branch>`
+  (pushed and merged, maybe with other lines added around it since) are
+  dropped, and the log says so; the rest are replayed on top. If that fails,
+  the branch is left exactly as it was and the error names the commit.
 - Per commit:
   1. Skipped when already backported (`Git-commit`/`Alt-commit`/`No-fix`),
      blacklisted, or part of the base kernel. Siblings come from kernel-source's
@@ -658,6 +662,11 @@ needs an agent there.
 - **Log file:** `~/.local/state/dashboard/dashboard.log`. It records every
   failed command with its output, every error or warning shown, crashed
   background tasks with tracebacks, and the doctor's findings.
+- **Errors you can copy:** error popups go away and can't be selected, so
+  every error (popups, failed backports, crashed background tasks with their
+  traceback) is also kept: `E`, on any screen, lists this session's errors in
+  a text view, and when you quit they are printed in the terminal. Questions
+  the backport helper asks in a dialog are also written to its log.
 - **Config problems** (a syntax error, a wrong type) don't stop the dashboard.
   The affected settings fall back to their defaults and the problems are shown
   at startup. When the settings screen saves over a file it couldn't read, it

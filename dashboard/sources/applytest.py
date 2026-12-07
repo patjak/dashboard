@@ -13,12 +13,14 @@ import re
 import shutil
 from pathlib import Path
 
-from dashboard.backport import scratch_root
+from dashboard.backport import git_sort_cache, git_sort_guarded, scratch_root
 from dashboard.config import KernelConfig
 from dashboard.sources import SourceError
 from dashboard.sources.kernel import APPLIES, APPLIES_STYLES, error_text, run, run_full  # noqa: F401
 
 TIMEOUT = 600
+# The checks keep their own git_sort cache, so they never get in the way of yours (backports, commits).
+CACHE_HOME = Path.home() / ".cache" / "dashboard"
 
 
 def available() -> bool:
@@ -89,7 +91,16 @@ async def try_commits(cfg: KernelConfig, base: str, shas: list[str], scratch: st
             (tree / names[sha]).write_bytes(
                 b"From: x <x@x>\nSubject: %s\nGit-commit: %s\nPatch-mainline: v6.13\nReferences: git-fixes\n\n---\n%s"
                 % (m.group(2), m.group(1), m.group(3)))
-        await must("series_insert", *in_tree, "./scripts/git_sort/series_insert", *names.values())
+        CACHE_HOME.mkdir(parents=True, exist_ok=True)
+
+        async def insert() -> tuple[int, str]:
+            code, out, err = await run_full(cfg, *in_tree, f"XDG_CACHE_HOME={CACHE_HOME}",
+                                            "./scripts/git_sort/series_insert", *names.values(), timeout=TIMEOUT)
+            return code, out + err
+
+        code, out = await git_sort_guarded(insert, git_sort_cache({"XDG_CACHE_HOME": str(CACHE_HOME)}))
+        if code != 0:
+            raise SourceError(f"series_insert: {error_text(out[-600:]) or f'exit {code}'}")
         position = {p: n for n, p in enumerate(series)}
         ours, place, after = set(names.values()), {}, len(series)
         for name in reversed(re.findall(r"^\s*(?:[+-]\S+\s+)*(patches\.\S+)", (tree / "series.conf").read_text(), re.M)):

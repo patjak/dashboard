@@ -1125,3 +1125,68 @@ def test_refresh_a_patch_that_applies_with_fuzz(world):
 def test_refresh_is_not_offered_for_a_real_conflict(world):
     _, ui, outcomes = run_backport(world, [world["b"]], ["s"])
     assert "f" not in ui.questions[0][1] and outcomes[0].result == "skipped"
+
+
+def test_rebase_drops_commits_already_upstream(world):
+    porter, _, _ = run_backport(world, [world["a"]], ["y"])  # one local commit: foo's patch
+    wt, origin = porter.worktree, world["origin"]
+    # A local blacklist fix, like the one that was pushed and merged in another form.
+    entries = "".join(f"{n:040x} # entry {n}\n" for n in range(1, 8))
+    (origin / "blacklist.conf").write_text("# blacklist\n" + entries)
+    git(origin, "commit", "-q", "-am", "blacklist entries")
+    git(porter.cfg.path, "fetch", "-q", "origin")
+    git(wt, "rebase", "-q", "origin/SL-16.0")
+    (wt / "blacklist.conf").write_text("# blacklist\n" + entries.replace("# entry 4", "# entry 4, fixed"))
+    git(wt, "commit", "-q", "-am", "blacklist.conf: fix entry 4")
+    # Upstream: the same fix arrived, and more entries around it, so the context differs.
+    (origin / "blacklist.conf").write_text(
+        "# blacklist\n" + entries.replace("# entry 4", "# entry 4, fixed").replace("# entry 3\n", "# entry 3\n" + "e" * 40 + " # new\n"))
+    git(origin, "commit", "-q", "-am", "merge: blacklist fix, and a new entry")
+    commit_file(origin, "README", "news\n", "upstream moved on")
+    git(porter.cfg.path, "fetch", "-q", "origin")
+
+    porter, ui, _ = run_backport(world, [world["a"]], [])
+    assert any("blacklist.conf: fix entry 4: already in origin/SL-16.0; dropped" in line for line in ui.lines)
+    assert git(wt, "log", "--format=%s", "origin/SL-16.0..HEAD").splitlines() == ["foo: fix line 10 (from scripts/log)."]
+    assert git(wt, "status", "--porcelain") == ""
+
+
+def test_rebase_that_fails_leaves_the_branch_as_it_was(world):
+    porter, _, _ = run_backport(world, [world["a"]], ["y"])
+    wt, origin = porter.worktree, world["origin"]
+    (wt / "blacklist.conf").write_text("# blacklist\n" + "a" * 40 + " # mine\n")
+    git(wt, "commit", "-q", "-am", "blacklist.conf: mine")
+    before = git(wt, "rev-parse", "HEAD")
+    (origin / "blacklist.conf").write_text("# blacklist\n" + "b" * 40 + " # theirs\n")  # a real conflict
+    git(origin, "commit", "-q", "-am", "theirs")
+    git(porter.cfg.path, "fetch", "-q", "origin")
+    with pytest.raises(backport.BackportError, match="failed at .* blacklist.conf: mine \\(left as it was\\)"):
+        run_backport(world, [world["a"]], [])
+    assert git(wt, "rev-parse", "HEAD") == before and git(wt, "status", "--porcelain") == ""
+
+
+def test_a_broken_git_sort_cache_is_removed_and_the_script_run_again(tmp_path, monkeypatch):
+    """An empty cache left by an interrupted rebuild makes every series_insert fail ("no such table: Dict")."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(backport, "GIT_SORT_LOCK", tmp_path / "git-sort.lock")
+    cache = tmp_path / "git-sort"
+    for path in (cache, tmp_path / "git-sort-shm", tmp_path / "git-sort-wal"):
+        path.write_text("")
+    calls = []
+
+    async def series_insert():
+        calls.append(cache.exists())
+        if cache.exists():
+            return 1, "Traceback …\ndbm.sqlite3.error: no such table: Dict\n"
+        cache.write_text("rebuilt")
+        return 0, ""
+
+    assert asyncio.run(backport.git_sort_guarded(series_insert)) == (0, "")
+    assert calls == [True, False] and cache.read_text() == "rebuilt"
+    assert not (tmp_path / "git-sort-shm").exists()
+
+    async def other_failure():  # anything else is just a failure: the cache stays
+        return 1, "patches.suse/x.patch: no Git-commit tag"
+
+    assert asyncio.run(backport.git_sort_guarded(other_failure))[0] == 1
+    assert cache.read_text() == "rebuilt"

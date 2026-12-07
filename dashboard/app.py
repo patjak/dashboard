@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import traceback
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -152,6 +153,7 @@ class Dashboard(App):
         Binding("R", "toggle_report_repo", "In report?"),
         Binding("S", "settings", "Settings"),
         Binding("D", "doctor", "Doctor"),
+        Binding("E", "show_errors", "Errors"),
         Binding("1", "tab('overview')", "Overview", show=False),
         Binding("2", "tab('bugzilla')", "Bugzilla", show=False),
         Binding("3", "tab('jira')", "Jira", show=False),
@@ -163,7 +165,7 @@ class Dashboard(App):
         Binding("9", "tab('github')", "GitHub", show=False),
         Binding("0", "tab('git')", "Git", show=False),
     ]
-    MAIN_ACTIONS = {b.action.split("(")[0] for b in BINDINGS}
+    MAIN_ACTIONS = {b.action.split("(")[0] for b in BINDINGS} - {"show_errors"}  # E works on every screen
 
     def __init__(self, config: Config, store: Store, other_instance: str = "", prompts: bool = False):
         super().__init__()
@@ -172,6 +174,7 @@ class Dashboard(App):
         self.config = config
         self.store = store
         self.other_instance = other_instance  # pid of another running dashboard, if any
+        self.errors: list[str] = []  # errors shown in popups: E lists them, and they're printed on exit
         self.items: dict[str, dict[str, Item]] = {name: {} for name in SOURCES}
         self.state: dict[str, str] = {}  # per-source status text for the subtitle
         self.cve_items: dict[str, Item] = {}
@@ -339,9 +342,21 @@ class Dashboard(App):
 
     # Errors: logged, and no background task may take the app down
 
-    def notify(self, message, *, title="", severity="information", timeout=None, markup=True) -> None:
+    def record_error(self, message: str, title: str = "") -> None:
+        """Keep an error for later: popups can't be copied and go away."""
+        self.errors.append(f"[{datetime.now():%H:%M:%S}] {title + ': ' if title else ''}{message}")
+
+    def errors_text(self) -> str:
+        return "\n\n".join(self.errors) + "\n" if self.errors else "No errors so far.\n"
+
+    def action_show_errors(self) -> None:
+        self.push_screen(ViewScreen(f"Errors this session (also in {logs.LOG_PATH})", self.errors_text()))
+
+    def notify(self, message, *, title="", severity="information", timeout=None, markup=True, keep=True) -> None:
         if severity in ("error", "warning"):
             logs.log.warning("%s%s", f"{title}: " if title else "", message)
+            if severity == "error" and keep:
+                self.record_error(str(message), title)
         kwargs = {"title": title, "severity": severity, "markup": markup}
         if timeout is not None:
             kwargs["timeout"] = timeout
@@ -352,8 +367,10 @@ class Dashboard(App):
             error = event.worker.error
             logs.log.error("background task %s failed", event.worker.name,
                            exc_info=(type(error), error, error.__traceback__) if error else None)
-            self.notify(f"{type(error).__name__}: {error} (details in {logs.LOG_PATH})",
-                        title="Something went wrong", severity="error", timeout=30)
+            details = "".join(traceback.format_exception(error)).rstrip() if error else "?"
+            self.record_error(f"background task {event.worker.name} failed:\n{details}", "Something went wrong")
+            self.notify(f"{type(error).__name__}: {error} (E lists errors; details in {logs.LOG_PATH})",
+                        title="Something went wrong", severity="error", timeout=30, keep=False)
 
     def table(self, name: str) -> DataTable:
         return self.query_one(f"#table-{name}", DataTable)
@@ -1500,11 +1517,15 @@ def main() -> None:
             sys.exit(run_import(config, store, args))
         lock_path = args.db.parent / "dashboard.lock"
         lock = locks.try_lock(lock_path)
+        app = Dashboard(config, store, other_instance="" if lock is not None else locks.holder(lock_path) or "?",
+                        prompts=True)
         try:
-            Dashboard(config, store, other_instance="" if lock is not None else locks.holder(lock_path) or "?",
-                      prompts=True).run()
+            app.run()
         finally:
             locks.release(lock)
+            if app.errors:  # back in the terminal: the errors stay readable (and copyable) there
+                print(f"Errors during this session (also in {logs.LOG_PATH}):\n", file=sys.stderr)
+                print(app.errors_text(), file=sys.stderr)
     except Exception:
         logs.log.exception("the dashboard crashed")
         raise

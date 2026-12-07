@@ -130,6 +130,43 @@ async def must(cwd: Path, *args: str, timeout: float = 600) -> str:
     return out
 
 
+# git_sort (series_insert)
+
+GIT_SORT_LOCK = STATE_DIR / "git-sort.lock"
+# The ways a broken ~/.cache/git-sort shows: an empty or half-written database, or one git_sort can't open.
+BROKEN_CACHE_RE = re.compile(r"CUnsupported|no such table|dbm\.(?:\w+\.)?error|database disk image is malformed")
+
+
+def git_sort_cache(env: dict | None = None) -> Path:
+    """Where git_sort keeps its cache: $XDG_CACHE_HOME/git-sort, else ~/.cache/git-sort."""
+    base = (env or os.environ).get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "git-sort"
+
+
+async def git_sort_guarded(call, cache: Path | None = None) -> tuple[int, str]:
+    """Run a git_sort script through ``call()`` -> (code, output), one at a time across dashboards.
+
+    A git_sort run that (re)builds the cache deletes it and starts over; another run reading it
+    meanwhile fails, and an interrupted rebuild leaves an empty database that makes every later run
+    fail ("no such table: Dict"). Such a broken cache is removed (git_sort builds it again) and the
+    script runs once more.
+    """
+    while (fd := locks.try_lock(GIT_SORT_LOCK)) is None:  # polled, so an abort doesn't hang on it
+        await asyncio.sleep(0.5)
+    try:
+        code, out = await call()
+        if code != 0 and BROKEN_CACHE_RE.search(out):
+            cache = cache or git_sort_cache()
+            logs.log.warning("git_sort's cache %s is broken; removing it and trying again", cache)
+            for path in (cache, *(cache.with_name(cache.name + s) for s in ("-shm", "-wal", ".db", ".dat",
+                                                                          ".dir", ".bak"))):
+                path.unlink(missing_ok=True)
+            code, out = await call()
+        return code, out
+    finally:
+        locks.release(fd)
+
+
 # Patch text
 
 def add_tags(patch: str, tags: list[str], signature: str = "") -> str:
@@ -301,14 +338,65 @@ class Backporter:
         behind = int((await must(self.worktree, "git", "rev-list", "--count", f"HEAD..{origin}")).strip())
         if behind:
             self.ui.log(f"{self.work_branch} is {behind} commits behind {origin}; rebasing…", "dim")
-            code, out = await run(self.worktree, "git", "rebase", origin)
-            if code != 0:
-                await run(self.worktree, "git", "rebase", "--abort")
-                raise BackportError(f"Rebasing {self.work_branch} onto {origin} failed (aborted):\n{out[-800:]}")
+            await self.rebase_onto(origin)
         ahead = int((await must(self.worktree, "git", "rev-list", "--count", f"{origin}..HEAD")).strip())
         self.ui.log(f"Working in {self.worktree} on {self.work_branch} "
                     f"({ahead} commits ahead of {origin})", "dim")
         return self.worktree
+
+    async def already_upstream(self, commit: str, origin: str) -> bool:
+        """Is the commit's change already in ``origin`` (pushed and merged, perhaps in another form)?
+
+        Its reverse applies there and it doesn't apply forward any more. Without context (-C0): the
+        lines around it often moved since (other blacklist entries, patches in series.conf), and the
+        lines kernel-source commits add (hashes, patch names, whole patch files) don't occur by chance.
+        """
+        diff = (await must(self.worktree, "git", "diff", "--binary", f"{commit}^", commit)).encode()
+        if not diff.strip():
+            return False
+        index = self.scratch / "upstream-check.index"
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+
+        async def git(*args: str, stdin: bytes | None = None) -> int:
+            proc = await asyncio.create_subprocess_exec(
+                "git", *args, cwd=self.worktree, env=env, stdin=asyncio.subprocess.PIPE if stdin is not None
+                else asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True)
+            await proc.communicate(stdin)
+            return proc.returncode
+
+        try:
+            if await git("read-tree", origin) != 0:
+                return False
+            reverse = await git("apply", "--cached", "--check", "-R", "-C0", stdin=diff)
+            forward = await git("apply", "--cached", "--check", "-C0", stdin=diff)
+            return reverse == 0 and forward != 0
+        finally:
+            index.unlink(missing_ok=True)
+
+    async def rebase_onto(self, origin: str) -> None:
+        """Bring the work branch up to ``origin``: commits whose change is already there (pushed and merged)
+        are dropped, the others replayed on top. When that fails, the branch is left as it was."""
+        before = (await must(self.worktree, "git", "rev-parse", "HEAD")).strip()
+        local = (await must(self.worktree, "git", "rev-list", "--reverse", "--no-merges", f"{origin}..HEAD")).split()
+        keep = []
+        for commit in local:
+            subject = (await must(self.worktree, "git", "log", "-1", "--format=%s", commit)).strip()
+            if await self.already_upstream(commit, origin):
+                self.ui.log(f"  {commit[:12]} {subject}: already in {origin}; dropped", "yellow")
+            else:
+                keep.append((commit, subject))
+        await must(self.worktree, "git", "reset", "-q", "--hard", origin)
+        for commit, subject in keep:
+            code, out = await run(self.worktree, "git", "cherry-pick", "--empty=drop", commit)
+            if code != 0:
+                await run(self.worktree, "git", "cherry-pick", "--abort")
+                await must(self.worktree, "git", "reset", "-q", "--hard", before)
+                raise BackportError(
+                    f"Rebasing {self.work_branch} onto {origin} failed at {commit[:12]} {subject} (left as it was):\n"
+                    f"{out[-600:]}\nIf that change is already in {origin} in another form, drop the commit: "
+                    f"git -C {self.worktree} rebase -i {origin}")
 
     async def handle_dirty_worktree(self) -> None:
         """Uncommitted changes (a patch kept for fixing, an interrupted run): view, reset or stop.
@@ -777,7 +865,8 @@ class Backporter:
 
         name = await self.make_patch(sha, mainline)
         self.current = name  # undone if the run is aborted from here on
-        code, out = await run(self.worktree, "./scripts/git_sort/series_insert", f"patches.suse/{name}")
+        code, out = await git_sort_guarded(
+            lambda: run(self.worktree, "./scripts/git_sort/series_insert", f"patches.suse/{name}"))
         if code != 0:
             await self.undo(name)
             return Outcome(sha, subject, "failed", f"series_insert: {out.strip()[-300:]}")

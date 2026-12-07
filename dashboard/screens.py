@@ -1105,6 +1105,7 @@ class ScreenUi:
         self.screen.query_one(RichLog).write(Text(text, style=style))
 
     async def ask(self, question: str, choices: list[tuple[str, str]], default: str) -> str:
+        self.log(question, "yellow")  # the dialog goes away; the question (often an error) stays in the log
         return await self.screen.app.push_screen_wait(ChoiceScreen(question, choices, default))
 
     async def text(self, question: str) -> str:
@@ -1232,6 +1233,7 @@ class BackportScreen(Screen):
                 self.ui.log(line, "bold cyan")
         except backport.BackportError as exc:
             self.ui.log(str(exc), "bold red")
+            self.keep_error(str(exc))
         except asyncio.CancelledError:
             self.ui.log("\nAborted. The patch being worked on was undone; commits made before stay.",
                         "bold yellow")
@@ -1239,10 +1241,17 @@ class BackportScreen(Screen):
         except Exception as exc:  # keep the log readable instead of crashing the app
             logs.log.exception("backport failed")
             self.ui.log(f"{type(exc).__name__}: {exc}", "bold red")
+            self.keep_error(f"{type(exc).__name__}: {exc}")
         finally:
             porter.close()
             self.running = False
             self.ui.log("\nDone. Esc closes.", "dim")
+
+    def keep_error(self, text: str) -> None:
+        """Into the log file and the app's error list (E, and printed on exit)."""
+        logs.log.error("backport of %s failed: %s", self.request.get("branch", "?"), text)
+        if hasattr(self.app, "record_error"):
+            self.app.record_error(text, f"Backport to {self.request.get('branch', '?')}")
 
     def action_close(self) -> None:
         if self._prompt and not self._prompt.done():  # Esc in the prompt: done asking

@@ -294,7 +294,7 @@ def test_other_screens_show_only_their_own_keys(monkeypatch, tmp_path):
 
     main, inside = asyncio.run(run())
     assert {"check_cves", "backport", "quit"} <= main
-    assert inside <= {"close", "command_palette"} and "close" in inside  # ^p is Textual's own
+    assert inside <= {"close", "command_palette", "show_errors"} and "close" in inside  # ^p is Textual's own
     assert started == []
 
 
@@ -494,3 +494,47 @@ def test_report_screen_shows_kernel_info(monkeypatch, tmp_path):
             assert pane.has_class("shown")
 
     asyncio.run(run())
+
+
+def test_backport_errors_are_kept_for_later(monkeypatch, tmp_path):
+    """Error popups go away and can't be copied: E lists them, and they're printed on exit."""
+    import asyncio
+
+    from textual.widgets import TextArea
+
+    from dashboard import screens
+    from dashboard.app import Dashboard
+    from dashboard.config import load_config
+    from dashboard.store import Store
+
+    class FailingPorter:
+        def __init__(self, cfg, branch, ui, *args, **kwargs):
+            pass
+
+        async def backport(self, commits):
+            raise screens.backport.BackportError("Rebasing SL-16.0-for-next failed at abc123")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(screens.backport, "Backporter", FailingPorter)
+    app = Dashboard(load_config(tmp_path / "config.toml"), Store(":memory:"))
+
+    async def run():
+        async with app.run_test(size=(160, 40)) as pilot:
+            await pilot.pause()
+            app.notify("Something broke", title="OBS", severity="error")
+            app.notify("just so you know")  # not an error: not kept
+            app.push_screen(screens.BackportScreen(app.config, {"branch": "SL-16.0", "commits": ["x"],
+                                                                "refs": "", "mainline": ""}))
+            await pilot.pause(0.3)
+            await pilot.press("E")  # works on the backport screen too
+            await pilot.pause()
+            assert isinstance(app.screen, screens.ViewScreen)
+            return app.screen.query_one(TextArea).text
+
+    shown = asyncio.run(run())
+    assert len(app.errors) == 2
+    assert "OBS: Something broke" in shown
+    assert "Backport to SL-16.0: Rebasing SL-16.0-for-next failed at abc123" in shown
+    assert "just so you know" not in shown
