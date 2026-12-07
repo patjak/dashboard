@@ -538,6 +538,9 @@ class SettingsScreen(Screen[bool]):
                             if (section.name, st.key) == ("github", "report_repos"):
                                 with Horizontal(classes="buttons"):
                                     yield Button("Choose repos…", id="pick-github-repos")
+                            if (section.name, st.key) == ("obs", "home_packages"):
+                                with Horizontal(classes="buttons"):
+                                    yield Button("Choose packages…", id="pick-home-packages")
                             if (section.name, st.key) == ("git", "repos"):
                                 with Horizontal(classes="buttons"):
                                     yield Button("Add repository…", id="pick-git-repo")
@@ -570,6 +573,8 @@ class SettingsScreen(Screen[bool]):
             self.pick_repos()
         elif button_id == "pick-git-repo":
             self.pick_git_repo()
+        elif button_id == "pick-home-packages":
+            self.pick_home_packages()
 
     def pick_git_repo(self) -> None:
         """Add a local git repository to [git] repos, chosen in a directory tree."""
@@ -603,7 +608,36 @@ class SettingsScreen(Screen[bool]):
             if repos is not None:
                 self.query_one("#github--report_repos", Input).value = ", ".join(repos)
 
-        self.app.push_screen(RepoPicker(cfg), chosen)
+        from dashboard.sources import github
+
+        self.app.push_screen(ChecklistPicker("Repositories whose work goes into the weekly report",
+                                             lambda: github.repos(cfg), cfg.report_repos, "public repositories"),
+                             chosen)
+
+    def pick_home_packages(self) -> None:
+        """Choose which packages of the OBS home projects are tracked."""
+        try:
+            values = self.collect()
+        except ValueError as exc:
+            self.notify(str(exc), severity="error")
+            return
+        from dashboard.config import _oscrc_user
+        from dashboard.sources import obs
+
+        cfg = settings.section_config(settings.SECTION["obs"], values["obs"])
+        cfg.user = cfg.user or _oscrc_user(cfg.apiurl)
+        if not cfg.user:
+            self.notify("No OBS user: set one above (or in oscrc) first.", severity="warning")
+            return
+
+        def chosen(packages: list[str] | None) -> None:
+            if packages is not None:
+                self.query_one("#obs--home_packages", Input).value = ", ".join(packages)
+
+        self.app.push_screen(ChecklistPicker(
+            f"Packages in home:{cfg.user} to track", lambda: obs.home_package_choices(cfg), cfg.home_packages,
+            "packages", note="Ticked packages are tracked (tab and report). With none ticked, all of them are."),
+            chosen)
 
     @work(group="settings-test", exit_on_error=False)
     async def run_test(self, name: str) -> None:
@@ -752,16 +786,16 @@ class GitRepoPicker(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class RepoPicker(ModalScreen[list[str] | None]):
-    """Tick the repositories whose work goes into the weekly report (report_repos).
+class ChecklistPicker(ModalScreen[list[str] | None]):
+    """Tick entries of a list loaded in the background (GitHub repositories, OBS packages, ...).
 
-    Lists the accounts' public repositories (own, member, contributed to). Patterns like owner/*
-    are kept as they are; repos chosen earlier that aren't listed any more stay chosen.
+    ``load()`` returns [{"name", "description", "why"}]. Patterns like owner/* are kept as they are;
+    entries chosen earlier that aren't listed any more stay chosen. Dismisses with the chosen names.
     """
 
     SCOPED_CSS = False
     DEFAULT_CSS = DIALOG_CSS + """
-    RepoPicker SelectionList {
+    ChecklistPicker SelectionList {
         height: auto;
         max-height: 24;
         margin-top: 1;
@@ -769,18 +803,23 @@ class RepoPicker(ModalScreen[list[str] | None]):
     """
     BINDINGS = [Binding("escape", "cancel", "Cancel"), Binding("ctrl+s", "done", "Done", priority=True)]
 
-    def __init__(self, cfg):
+    def __init__(self, title: str, load, chosen: list[str], noun: str = "entries", note: str = ""):
         super().__init__()
-        self.cfg = cfg
-        self.patterns = [r for r in cfg.report_repos if "/" not in r or any(c in r for c in "*?[")]
-        self.chosen = {r for r in cfg.report_repos if r not in self.patterns}
+        self.title_text = title
+        self.loader = load
+        self.noun = noun
+        self.note = note
+        self.patterns = [r for r in chosen if "/" not in r or any(c in r for c in "*?[")]
+        self.chosen = {r for r in chosen if r not in self.patterns}
         self.repos: list[dict] = []
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
-            yield Label("Repositories whose work goes into the weekly report")
+            yield Label(self.title_text)
+            if self.note:
+                yield Static(self.note, classes="hint")
             yield Input(placeholder="filter", id="repo-filter", compact=True)
-            yield Static("Loading the repositories…", id="repo-status")
+            yield Static(f"Loading the {self.noun}…", id="repo-status")
             yield SelectionList[str](id="repo-list")
             kept = f"  ·  kept as they are: {', '.join(self.patterns)}" if self.patterns else ""
             yield Label(f"space ticks · ctrl+s done · Esc cancels{kept}", classes="hint")
@@ -793,18 +832,16 @@ class RepoPicker(ModalScreen[list[str] | None]):
 
     @work(exit_on_error=False)
     async def load(self) -> None:
-        from dashboard.sources import github
-
         status = self.query_one("#repo-status", Static)
         try:
-            self.repos = await github.repos(self.cfg)
+            self.repos = await self.loader()
         except SourceError as exc:
             status.update(Text(str(exc), style="bold red"))
             return
         listed = {r["name"].lower() for r in self.repos}
         self.repos = [{"name": n, "description": "", "why": "chosen before"}
                       for n in sorted(self.chosen) if n.lower() not in listed] + self.repos
-        status.update(f"{len(self.repos)} public repositories")
+        status.update(f"{len(self.repos)} {self.noun}")
         self.show()
         self.query_one("#repo-list").focus()
 
@@ -848,6 +885,9 @@ class RepoPicker(ModalScreen[list[str] | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+RepoPicker = ChecklistPicker  # the GitHub report repositories use it as it is
 
 
 class ChoiceScreen(ModalScreen[str]):

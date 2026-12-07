@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
+import fnmatch
 import re
 from urllib.parse import quote, urlsplit
 
@@ -220,9 +221,28 @@ def limited_api(cfg: ObsConfig):
     return api
 
 
+def chosen_home_package(cfg: ObsConfig, project: str, package: str) -> bool:
+    """Is it one of ``home_packages`` (project/package or a pattern)? With none chosen, all are."""
+    name = f"{project}/{package}"
+    return not cfg.home_packages or any(fnmatch.fnmatchcase(name, p.strip()) for p in cfg.home_packages)
+
+
 async def home_packages(cfg: ObsConfig, api) -> set[tuple[str, str]]:
-    """The packages in home:<user> and its subprojects (when ``home`` is on)."""
+    """The tracked packages in home:<user> and its subprojects (when ``home`` is on)."""
     if not cfg.home or not cfg.user:
+        return set()
+    return {(p, n) for p, n in await all_home_packages(cfg, api) if chosen_home_package(cfg, p, n)}
+
+
+async def home_package_choices(cfg: ObsConfig) -> list[dict]:
+    """For the settings picker: every package in the home projects."""
+    found = sorted(await all_home_packages(cfg, limited_api(cfg)))
+    return [{"name": f"{p}/{n}", "description": "", "why": ""} for p, n in found]
+
+
+async def all_home_packages(cfg: ObsConfig, api) -> set[tuple[str, str]]:
+    """Every package in home:<user> and its subprojects."""
+    if not cfg.user:
         return set()
     home = f"home:{cfg.user}"
     root = await api(f"/search/project/id?match={quote(f'@name={home!r} or starts-with(@name,{home + chr(58)!r})')}")

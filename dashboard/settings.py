@@ -65,6 +65,8 @@ SECTIONS = (
         Setting("home", "My home projects", "home:<user> and all its subprojects: their packages in the tab, and "
                 "the work in them in the report (for packages synced from git, e.g. src.opensuse.org, the git "
                 "commits)"),
+        Setting("home_packages", "Home packages to track", "Comma separated project/package (or patterns like "
+                "home:me:rocm/*); empty: all of them. 'Choose packages…' lists them to tick."),
     ), help="OBS is reached through osc, so osc must already be logged in."),
     Section("github", "GitHub", GitHubConfig, (
         Setting("accounts", "Accounts", "Comma separated GitHub logins. Log in to each once with `gh auth login` "

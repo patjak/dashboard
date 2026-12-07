@@ -554,6 +554,11 @@ commits ("Created the package" for a new one, "Branched from …" for an
 src.opensuse.org) the report uses your commits in that repository instead,
 read from its public API, since OBS only mirrors them.
 
+To track only some of them, list them under **Home packages to track**
+(`home_packages`, `project/package` or patterns like `home:me:rocm/*`), or press
+**Choose packages…** to tick them in a list of every package in your home
+projects. With none chosen, all are tracked.
+
 The `[report]` section sets the header template, the output directory and the
 line width. Header placeholders: `{name}`, `{weeks}` ("week 48" / "weeks 46-48"),
 `{week}` ("48" / "46-48"), `{year}`, `{start}`, `{end}`.

@@ -53,6 +53,7 @@ web_url = "https://build.opensuse.org"
 projects = []
 check_builds = true
 home = true              # home:<user> and its subprojects too (packages synced from git: their commits)
+home_packages = []       # only these of them, e.g. ["home:me:tools/foo", "home:me:rocm/*"]; empty: all
 
 [github]
 # Through the gh CLI: log in once per account with `gh auth login`.
@@ -165,6 +166,7 @@ class ObsConfig:
     projects: list[str] = field(default_factory=list)
     check_builds: bool = True
     home: bool = True  # home:<user> and its subprojects: their packages, and my work in them for the report
+    home_packages: list[str] = field(default_factory=list)  # project/package (or patterns) to track; empty: all
 
     @property
     def enabled(self) -> bool:

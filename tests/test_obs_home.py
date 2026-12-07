@@ -104,6 +104,63 @@ def test_work_in_home_projects_for_the_report(monkeypatch):
     assert url.params["sha"] == "main" and url.params["since"] == "2026-11-01T00:00:00Z"
 
     # Not a Gitea (404): nothing, no error.
+    # Only the chosen home packages: intel-dpcpp and blender aren't looked at.
+    acts = asyncio.run(obs.activity(ObsConfig(user="me", home_packages=["home:me:rocm/llamacpp"]), START, END))
+    assert [a.text for a in acts] == ["Committed: Update to b7000"]
+
     monkeypatch.setattr(obs, "GIT_TRANSPORT", httpx.MockTransport(lambda r: httpx.Response(404, text="no")))
     acts = asyncio.run(obs.activity(ObsConfig(user="me"), START, END))
     assert sorted(a.text for a in acts) == ["Branched from openSUSE:Factory/blender", "Committed: Update to b7000"]
+
+
+def test_choosing_home_packages():
+    cfg = ObsConfig(user="me", home_packages=["home:me:rocm/llamacpp"])
+    assert asyncio.run(obs.home_packages(cfg, fake_api([]))) == {("home:me:rocm", "llamacpp")}
+    cfg.home_packages = ["home:me:rocm/*"]
+    assert asyncio.run(obs.home_packages(cfg, fake_api([]))) == {("home:me:rocm", "llamacpp"), ("home:me:rocm", "blender")}
+    cfg.home_packages = []  # none chosen: all
+    assert len(asyncio.run(obs.home_packages(cfg, fake_api([])))) == 3
+
+
+def test_the_package_picker_in_settings(monkeypatch, tmp_path):
+    from textual.app import App
+    from textual.widgets import Input, SelectionList
+
+    from dashboard import settings
+    from dashboard.screens import ChecklistPicker, SettingsScreen
+
+    monkeypatch.setattr(obs, "limited_api", lambda cfg: fake_api([]))
+    path = tmp_path / "config.toml"
+    path.write_text('[obs]\nuser = "me"\nhome_packages = ["home:me:rocm/llamacpp"]\n')
+
+    class Host(App):
+        def on_mount(self):
+            self.push_screen(SettingsScreen(path))
+
+    async def run():
+        app = Host()
+        async with app.run_test(size=(160, 50)) as pilot:
+            await pilot.pause()
+            app.screen.pick_home_packages()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            picker = app.screen
+            assert isinstance(picker, ChecklistPicker)
+            listing = picker.query_one(SelectionList)
+            names = [listing.get_option_at_index(i).value for i in range(listing.option_count)]
+            assert names == ["home:me:branches:graphics/intel-dpcpp", "home:me:rocm/blender", "home:me:rocm/llamacpp"]
+            assert listing.selected == ["home:me:rocm/llamacpp"]
+            listing.focus()
+            await pilot.press("space")  # tick intel-dpcpp
+            await pilot.pause()
+            await pilot.press("ctrl+s")
+            await pilot.pause()
+            field = app.screen.query_one("#obs--home_packages", Input)
+            assert field.value == "home:me:branches:graphics/intel-dpcpp, home:me:rocm/llamacpp"
+            app.screen.action_save()
+            await pilot.pause()
+            assert settings.read_raw(path)["obs"]["home_packages"] == [
+                "home:me:branches:graphics/intel-dpcpp", "home:me:rocm/llamacpp"]
+
+    asyncio.run(run())
