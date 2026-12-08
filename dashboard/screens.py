@@ -14,7 +14,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
-    Button, DirectoryTree, Footer, Input, Label, OptionList, RadioButton, RadioSet, RichLog, SelectionList, Static, Switch,
+    Button, DataTable, DirectoryTree, Footer, Input, Label, OptionList, RadioButton, RadioSet, RichLog, SelectionList, Static, Switch,
     TabbedContent, TabPane, TextArea,
 )
 from textual.widgets.selection_list import Selection
@@ -434,25 +434,25 @@ class ReportScreen(Screen):
             return
         if self.editor.text != self.saved_text:  # mail what's saved, so the file matches what was sent
             self.action_save()
-        await self.app.push_screen_wait(ViewScreen(f"Email to {to.label} (not sent yet)", mail.preview(cfg, msg, to)))
         before = [s for s in self.store.sent(self.period.label) if s["kind"] == to.kind]
         again = f" It was already sent there {before[-1]['sent_at'][:16].replace('T', ' ')} (UTC)." if before else ""
-        if to.kind == "list":
+        if not await self.app.push_screen_wait(SendScreen(to.label, mail.preview(cfg, msg, to),
+                                                          f"   ·  {again.strip()}" if again else "")):
+            self.notify("Not sent.")
+            return
+        if to.kind == "list":  # the list: one more step, typed
             typed = await self.app.push_screen_wait(TextScreen(
                 f"This mails the report to {to.label}.{again} Type send to go ahead:"))
             if (typed or "").strip().lower() != "send":
                 self.notify("Not sent.")
                 return
-        elif not await self.app.push_screen_wait(ConfirmScreen(f"Send the report to {to.label}?{again}")):
-            self.notify("Not sent.")
-            return
         self.notify(f"Sending to {to.label}…")
         try:
             await mail.send(cfg, msg, to)
         except SourceError as exc:
             self.notify(str(exc), title="Not sent", severity="error", timeout=30)
             return
-        self.store.record_sent(self.period.label, to.kind, to.label, msg["Subject"], msg["Message-ID"])
+        self.store.record_sent(self.period.label, to.kind, to.label, msg["Subject"], msg["Message-ID"], text)
         self.query_one("#heading", Label).update(self.heading())
         self.notify(f"Sent to {to.label}.", title="Report mailed")
 
@@ -548,6 +548,111 @@ class ReportScreen(Screen):
                 self.dismiss()
 
         self.app.push_screen(ConfirmScreen("Close without saving the report?"), confirm)
+
+
+class SendScreen(ModalScreen[bool]):
+    """The email as it will go out, and the way to send it: s sends, Esc doesn't."""
+
+    DEFAULT_CSS = """
+    SendScreen {
+        align: center middle;
+    }
+    SendScreen #send-box {
+        width: 95%;
+        height: 90%;
+        border: thick $accent;
+        background: $surface;
+    }
+    SendScreen TextArea {
+        height: 1fr;
+    }
+    SendScreen #send-hint {
+        padding: 0 1;
+        background: $boost;
+        width: 100%;
+    }
+    """
+    BINDINGS = [Binding("s", "answer(True)", "Send"), Binding("escape,q", "answer(False)", "Don't send")]
+
+    def __init__(self, to: str, preview: str, note: str = ""):
+        super().__init__()
+        self.to = to
+        self.preview = preview
+        self.note = note
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="send-box"):
+            area = TextArea(self.preview, read_only=True, show_line_numbers=False, soft_wrap=False)
+            area.border_title = f"Email to {self.to}: not sent yet"
+            yield area
+            yield Label(Text.assemble(("s", "bold"), f" sends it to {self.to}    ", ("Esc", "bold"),
+                                      f" doesn't send{self.note}"), id="send-hint")
+
+    def on_mount(self) -> None:
+        self.query_one(TextArea).focus()
+
+    def action_answer(self, send: bool) -> None:
+        self.dismiss(send)
+
+
+class SentReportsScreen(Screen):
+    """The reports I mailed, newest first; Enter shows what was sent."""
+
+    DEFAULT_CSS = """
+    SentReportsScreen #heading {
+        padding: 0 1;
+        background: $accent;
+        width: 100%;
+    }
+    SentReportsScreen DataTable {
+        height: 1fr;
+    }
+    """
+    BINDINGS = [Binding("escape,q", "close", "Close"), Binding("enter", "show", "Show")]
+
+    def __init__(self, config: Config, store: Store):
+        super().__init__()
+        self.config = config
+        self.rows = store.all_sent()
+
+    def compose(self) -> ComposeResult:
+        yield Label(f"Mailed reports ({len(self.rows)})  ·  Enter shows what was sent", id="heading")
+        yield DataTable(cursor_type="row", zebra_stripes=True)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one(DataTable)
+        table.add_columns("Sent", "Period", "To", "Subject")
+        for row in self.rows:
+            when = datetime.fromisoformat(row["sent_at"]).astimezone().strftime("%a %Y-%m-%d %H:%M")
+            to = Text(f"{row['kind']}: ", style="bold" if row["kind"] == "list" else "dim") + Text(row["recipients"])
+            table.add_row(when, row["period"], to, row["subject"])
+        if not self.rows:
+            self.query_one("#heading", Label).update("No reports mailed yet (ctrl+e in the report screen mails one)")
+        table.focus()
+
+    def text_of(self, row: dict) -> tuple[str, str]:
+        """(title, text): the text as mailed, or for older mails the saved report file."""
+        title = f"{row['subject']} → {row['recipients']}"
+        if row.get("body"):
+            return title, row["body"]
+        path = self.config.report.path / f"weekly-report-{row['period']}.txt"
+        if path.exists():
+            return (f"{title} (the saved file; the mailed text wasn't kept then, so it may differ)",
+                    path.read_text(errors="replace"))
+        return title, f"The mailed text wasn't kept for this one, and {path} is gone.\n"
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        event.stop()
+        self.action_show()
+
+    def action_show(self) -> None:
+        table = self.query_one(DataTable)
+        if self.rows and table.cursor_row is not None:
+            self.app.push_screen(ViewScreen(*self.text_of(self.rows[table.cursor_row])))
+
+    def action_close(self) -> None:
+        self.dismiss()
 
 
 class SettingsScreen(Screen[bool]):

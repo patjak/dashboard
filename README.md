@@ -78,14 +78,20 @@ without you choosing the address and confirming:
 1. **Choose:** the test address, the list, another address, or a dry run.
    A dry run shows the email and msmtp's settings (`msmtp --pretend`, no
    connection) and sends nothing.
-2. **Preview:** the whole email (From, To, Subject, Date, the body as it is
-   in the editor) and the msmtp command. Unsaved edits are saved first, so
-   the file matches what was sent.
-3. **Confirm:** "Send to …?" for the test or another address. For the list
-   you type `send`. If it was already sent there, it says when.
+2. **Preview and send:** the whole email (From, To, Subject, Date, the body
+   as it is in the editor) and the msmtp command it will be sent with.
+   Unsaved edits are saved first, so the file matches what was sent. The line
+   under it says what to do: `s` sends, Esc doesn't. If it was already sent
+   there, it says when.
+3. **The list:** after `s`, you also type `send`.
 4. **Send:** the message is piped to `msmtp -a <account>
    --read-envelope-from -- <addresses>`. Errors are explained (VPN down,
    login refused, certificate). The heading then shows "mailed to … <when>".
+
+`M` in the main window lists every mailed report, newest first: when, the
+period, test or list and the address, the subject. Enter shows the text as
+it was mailed. For mails sent before the dashboard kept the text, it shows
+the saved report file instead, which may have changed since.
 
 On the command line it mails the saved report file:
 
@@ -616,6 +622,7 @@ so the dashboard shows data immediately and works offline.
 | h     | mark a CVE as handled (CVEs tab)         |
 | R     | GitHub tab: the row's repo in or out of the work report |
 | ctrl+e | mail the report (report screen)         |
+| M     | mailed reports (Enter shows what was sent) |
 | S     | settings                                 |
 | D     | doctor: check the setup                  |
 | x     | delete topic or journal entry            |

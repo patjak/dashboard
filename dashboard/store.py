@@ -117,6 +117,7 @@ class Store:
                                    "handled_at": "TEXT NOT NULL DEFAULT ''", "deadline": "TEXT NOT NULL DEFAULT ''"})
         self._add_columns("cve_branches", dict.fromkeys(("applies", "applies_commit", "applies_base", "applies_at"),
                                                          "TEXT NOT NULL DEFAULT ''"))
+        self._add_columns("mail_sent", {"body": "TEXT NOT NULL DEFAULT ''"})  # the text as mailed
 
     def _add_columns(self, table: str, columns: dict[str, str]) -> None:
         """Columns newer versions added to an existing database."""
@@ -335,10 +336,16 @@ class Store:
                 if row["cve"] not in mine:
                     self.db.execute("UPDATE cves SET mine = 0, released_at = ? WHERE cve = ?", (stamp, row["cve"]))
 
-    def record_sent(self, period: str, kind: str, recipients: str, subject: str, message_id: str) -> None:
+    def record_sent(self, period: str, kind: str, recipients: str, subject: str, message_id: str,
+                    body: str = "") -> None:
         with self.db:
-            self.db.execute("INSERT INTO mail_sent (sent_at, period, kind, recipients, subject, message_id) "
-                            "VALUES (?, ?, ?, ?, ?, ?)", (now(), period, kind, recipients, subject, message_id))
+            self.db.execute("INSERT INTO mail_sent (sent_at, period, kind, recipients, subject, message_id, body) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)", (now(), period, kind, recipients, subject, message_id,
+                                                             body))
+
+    def all_sent(self) -> list[dict]:
+        """Every mailed report, newest first."""
+        return [dict(r) for r in self.db.execute("SELECT * FROM mail_sent ORDER BY sent_at DESC, id DESC")]
 
     def sent(self, period: str) -> list[dict]:
         """Mails of the report for ``period``, oldest first."""

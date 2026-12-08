@@ -119,21 +119,28 @@ def test_report_screen_mails_only_after_asking(msmtp, tmp_path):
             await pilot.press("ctrl+e")
             await wait_for(pilot, screens.ChoiceScreen)
             await pilot.press("l")
-            await wait_for(pilot, screens.ViewScreen)
+            await wait_for(pilot, screens.SendScreen)
             assert "To: suse-labs@suse.de" in app.screen.query_one("TextArea").text
-            await pilot.press("escape")
+            assert "s sends it to suse-labs@suse.de" in str(app.screen.query_one("#send-hint").render())
+            await pilot.press("escape")  # Esc: not sent, nothing more asked
+            await app.workers.wait_for_complete()
+            assert not isinstance(app.screen, screens.TextScreen) and not (msmtp / "message").exists()
+            await pilot.press("ctrl+e")
+            await wait_for(pilot, screens.ChoiceScreen)
+            await pilot.press("l")
+            await wait_for(pilot, screens.SendScreen)
+            await pilot.press("s")
             await wait_for(pilot, screens.TextScreen)
             await pilot.press(*"yes", "enter")
             await app.workers.wait_for_complete()
             assert not (msmtp / "message").exists() and store.sent(period.label) == []
-            # The test address: preview, confirm, sent.
+            # The test address: the preview, s sends.
             await pilot.press("ctrl+e")
             await wait_for(pilot, screens.ChoiceScreen)
             await pilot.press("t")
-            await wait_for(pilot, screens.ViewScreen)
-            await pilot.press("escape")
-            await wait_for(pilot, screens.ConfirmScreen)
-            await pilot.press("y")
+            await wait_for(pilot, screens.SendScreen)
+            assert "will be sent with: msmtp -a suse" in app.screen.query_one("TextArea").text
+            await pilot.press("s")
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert "mailed to me@gmail.com" in str(screen.query_one("#heading").render())
@@ -142,7 +149,7 @@ def test_report_screen_mails_only_after_asking(msmtp, tmp_path):
     assert (msmtp / "args").read_text().split()[-1] == "me@gmail.com"
     assert REPORT.encode() in (msmtp / "message").read_bytes().replace(b"\r\n", b"\n")
     [sent] = store.sent(period.label)
-    assert sent["kind"] == "test" and sent["recipients"] == "me@gmail.com"
+    assert sent["kind"] == "test" and sent["recipients"] == "me@gmail.com" and sent["body"] == REPORT
 
 
 def test_cli_dry_run_and_needs_a_saved_report(msmtp, tmp_path, capsys):
@@ -166,3 +173,43 @@ def test_cli_dry_run_and_needs_a_saved_report(msmtp, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "To: suse-labs@suse.de" in out and "DRY RUN: nothing was sent" in out and "s3cret" not in out
     assert not (msmtp / "message").exists()
+
+
+def test_the_mailed_reports_are_listed(tmp_path):
+    """M: every mailed report, newest first; Enter shows the text as mailed (older ones: the saved file)."""
+    import asyncio
+
+    from textual.app import App
+    from textual.widgets import DataTable, TextArea
+
+    from dashboard import screens
+    from dashboard.config import load_config
+    from dashboard.store import Store
+
+    cfg = load_config(tmp_path / "config.toml")
+    cfg.report.dir = str(tmp_path / "reports")
+    cfg.report.path.mkdir(parents=True)
+    (cfg.report.path / "weekly-report-2026-W47.txt").write_text("the saved W47 report\n")
+    store = Store(":memory:")
+    store.record_sent("2026-W47", "list", "suse-labs@suse.de", "work report - me - week 47", "<1@x>")  # before bodies
+    store.record_sent("2026-W48", "test", "me@gmail.com", "work report - me - week 48", "<2@x>", "W48 as mailed\n")
+    # Sent in the same second here: the later one (higher id) comes first.
+    assert store.all_sent()[0]["period"] == "2026-W48"
+    app = App()
+
+    async def run():
+        async with app.run_test(size=(140, 30)) as pilot:
+            app.push_screen(screens.SentReportsScreen(cfg, store))
+            await pilot.pause()
+            assert app.screen.query_one(DataTable).row_count == 2
+            await pilot.press("enter")
+            await pilot.pause()
+            newest = app.screen.query_one(TextArea).text
+            await pilot.press("escape", "down", "enter")
+            await pilot.pause()
+            older = app.screen.query_one(TextArea), app.screen.query_one(TextArea).border_title
+            return newest, older[0].text, older[1]
+
+    newest, older, title = asyncio.run(run())
+    assert newest == "W48 as mailed\n"
+    assert older == "the saved W47 report\n" and "may differ" in title

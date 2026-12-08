@@ -164,7 +164,7 @@ def preview(cfg: MailConfig, msg: EmailMessage, to: Target) -> str:
     """What will be sent, for the user to check: headers, body, and the msmtp command."""
     headers = "\n".join(f"{k}: {v}" for k, v in msg.items() if k.lower() in ("from", "to", "cc", "subject", "date"))
     command = " ".join(send_command(cfg, to))
-    return f"{headers}\n\n{msg.get_content()}\n---\nsent with: {command}  (the message on stdin)"
+    return f"{headers}\n\n{msg.get_content()}\n---\nwill be sent with: {command}  (the message on stdin)"
 
 
 def recipients_of(msg: EmailMessage) -> list[str]:

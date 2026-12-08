@@ -24,7 +24,7 @@ from dashboard.config import CONFIG_PATH, DATA_DIR, Config, load_config
 from dashboard.models import TOPIC_STATUSES, Item, JournalEntry, Topic, report_label
 from dashboard.screens import (
     BackportDialog, BackportScreen, ConfirmScreen, JournalScreen, NoteScreen, PasswordScreen, PeriodScreen,
-    ReportScreen, SettingsScreen, TopicScreen, ViewScreen,
+    ReportScreen, SentReportsScreen, SettingsScreen, TopicScreen, ViewScreen,
 )
 from dashboard.sources import SourceError, bugzilla, github, gitfixes, jira, kernel, localgit, obs
 from dashboard.store import Store
@@ -154,6 +154,7 @@ class Dashboard(App):
         Binding("S", "settings", "Settings"),
         Binding("D", "doctor", "Doctor"),
         Binding("E", "show_errors", "Errors"),
+        Binding("M", "sent_reports", "Mailed reports"),
         Binding("1", "tab('overview')", "Overview", show=False),
         Binding("2", "tab('bugzilla')", "Bugzilla", show=False),
         Binding("3", "tab('jira')", "Jira", show=False),
@@ -348,6 +349,9 @@ class Dashboard(App):
 
     def errors_text(self) -> str:
         return "\n\n".join(self.errors) + "\n" if self.errors else "No errors so far.\n"
+
+    def action_sent_reports(self) -> None:
+        self.push_screen(SentReportsScreen(self.config, self.store))
 
     def action_show_errors(self) -> None:
         self.push_screen(ViewScreen(f"Errors this session (also in {logs.LOG_PATH})", self.errors_text()))
@@ -1363,7 +1367,7 @@ def run_mail(config: Config, store: Store, period: report.Period, args: argparse
     except SourceError as exc:
         print(f"Not sent: {exc}", file=sys.stderr)
         return 1
-    store.record_sent(period.label, to.kind, to.label, msg["Subject"], msg["Message-ID"])
+    store.record_sent(period.label, to.kind, to.label, msg["Subject"], msg["Message-ID"], text)
     print(f"Sent to {to.label}.")
     return 0
 
