@@ -9,14 +9,27 @@ A Textual TUI that keeps track of what I'm working on:
 - **OBS** (build.opensuse.org): packages I maintain, their build status, and open
   requests involving me.
 - **CVEs**: kernel CVE backports for the CVE bugs assigned to me, per branch
-  (needed / pushed / merged), from a kernel-source checkout.
+  (needed / local / pushed / merged), from a kernel-source checkout.
+- **Git-fixes**: upstream fixes for patches already in my kernel branches, and
+  whether they apply.
+- **GitHub**: issues, pull requests and notifications of my accounts.
+- **Git**: local repositories, their uncommitted and unpushed work.
 - **Topics**: my own work items, with markdown notes and an open/active/done status.
 
 The **Overview** tab collects everything that needs attention (needinfo, failed
 builds, requests from others), active topics, and anything I've pinned.
-Any row can carry a local note.
+Any row can carry a local note. On top of that: a weekly report (optionally
+written by a local AI model and mailed with msmtp), a commit viewer with an AI
+review, and a backport helper for kernel-source.
+
+![The Overview tab](docs/screenshots/overview.svg)
+
+The screenshots show made-up demo data; `python3 scripts/screenshots.py`
+makes them again.
 
 ## Weekly report
+
+![The report screen, with a change for the AI typed under it](docs/screenshots/report.svg)
 
 Press `w` for last week's report, the one to send on Monday, or run
 `dashboard report [--save]`. `W` (or `--weeks PERIOD`) picks another period.
@@ -173,6 +186,8 @@ models still do.
 
 ## CVE tracking
 
+![The CVEs tab](docs/screenshots/cves.svg)
+
 For every CVE in an open bug assigned to me, the CVEs tab shows per branch:
 
 | State | Meaning |
@@ -251,6 +266,8 @@ watch_refresh_hours = 24  # ... and for the ones that were mine once
 ```
 
 ## Git-fixes
+
+![The Git-fixes tab](docs/screenshots/gitfixes.svg)
 
 The Git-fixes tab (`8`) lists upstream commits that fix patches *you* backported
 and that the branch doesn't have yet. It needs the `git-fixes` package and an
@@ -356,6 +373,8 @@ emails = ["old.address@example.com"]
 ```
 
 ## The viewer
+
+![An upstream commit in the viewer](docs/screenshots/viewer.svg)
 
 CVEs, git-fixes and GitHub items open in the dashboard's own viewer, coloured
 like tig's pager, with a cursor line:
