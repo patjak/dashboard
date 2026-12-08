@@ -461,7 +461,7 @@ def test_report_screen_shows_kernel_info(monkeypatch, tmp_path):
     from dashboard.config import load_config
     from dashboard.store import Store
 
-    async def generate(config, store, period, use_ai=False, progress=None, kernel_info=None):
+    async def generate(config, store, period, use_ai=False, progress=None, kernel_info=None, facts=None):
         if use_ai and kernel_info:
             kernel_info("kernel-source commits passed to the AI\n[PED-7] Feature\n  - i2c: x [SL-16.1 (merged)]")
         return ("AI draft" if use_ai else "plain draft"), []
@@ -582,3 +582,72 @@ def test_the_backport_screen_shows_what_it_is_doing(monkeypatch, tmp_path):
     (busy, text), waiting = asyncio.run(run())
     assert busy and "git fetch origin…" in text and "(total 0:00)" in text
     assert not waiting
+
+
+def test_asking_the_ai_to_change_the_report(monkeypatch, tmp_path):
+    """After an AI write, a prompt under the report: the model's revision replaces the draft, ctrl+z undoes it."""
+    import asyncio
+    from datetime import date
+
+    from textual.app import App
+    from textual.widgets import Input
+
+    from dashboard import ai, report, screens
+    from dashboard.config import load_config
+    from dashboard.store import Store
+
+    async def generate(config, store, period, use_ai=False, progress=None, kernel_info=None, facts=None):
+        if use_ai and facts:
+            facts("Item: [Bug 1] Crash\nMy notes: fixed the crash in SL-16.1")
+        return ("AI draft\n" if use_ai else "plain draft\n"), []
+
+    asked = []
+
+    class FakeReviser:
+        def __init__(self, cfg, facts="", width=76, transport=None):
+            asked.append(("facts", facts))
+
+        async def revise(self, text, request):
+            asked.append((text, request))
+            if request == "break":
+                raise ai.SourceError("Ollama: cannot reach it")
+            return text.upper()
+
+    monkeypatch.setattr(report, "generate", generate)
+    monkeypatch.setattr(ai, "Reviser", FakeReviser)
+    cfg = load_config(tmp_path / "config.toml")
+    cfg.report.dir = str(tmp_path / "reports")
+    cfg.ollama.model = "m"
+    period = report.parse_period("2026-W48", date(2026, 11, 30))
+    app = App()
+
+    async def run():
+        async with app.run_test(size=(160, 40)) as pilot:
+            screen = screens.ReportScreen(cfg, Store(":memory:"), period)
+            app.push_screen(screen)
+            await pilot.pause()
+            box = screen.query_one("#ask-box")
+            assert not box.has_class("shown")  # plain draft: no prompt until asked for (ctrl+a)
+            await pilot.press("ctrl+g", "y")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert box.has_class("shown") and app.focused is screen.query_one("#ask", Input)
+            await pilot.press(*"shorter", "enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert screen.editor.text == "AI DRAFT\n"
+            await pilot.press(*"break", "enter")  # a failure leaves the draft as it was
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert screen.editor.text == "AI DRAFT\n"
+            screen.editor.focus()
+            await pilot.press("ctrl+z")
+            assert screen.editor.text == "AI draft\n"  # the change was one undo step
+            screen.query_one("#ask", Input).focus()
+            await pilot.press("escape")  # hides the prompt, doesn't close the report
+            await pilot.pause()
+            assert not box.has_class("shown") and app.screen is screen
+
+    asyncio.run(run())
+    assert asked[0] == ("facts", "Item: [Bug 1] Crash\nMy notes: fixed the crash in SL-16.1")
+    assert asked[1:] == [("AI draft\n", "shorter"), ("AI DRAFT\n", "break")]

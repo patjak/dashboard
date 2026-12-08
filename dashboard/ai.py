@@ -17,6 +17,19 @@ from dashboard import ollama
 from dashboard.config import OllamaConfig
 from dashboard.sources import SourceError
 
+GLOSSARY = """\
+Glossary: "Bug" and bsc# are SUSE Bugzilla bugs. "SR#" is an Open Build \
+Service submit request; "submit to <project>" sends a package change \
+there, and openSUSE:Factory is the Tumbleweed distribution. "Committed" \
+is a package change in the Open Build Service. "needinfo" is a request \
+for information on a bug. Kernel CVE fixes are backported to SUSE kernel \
+branches (SL-16.0, SL-16.1, SLE15-SP7, fixes/linux-6.4, ...): "Pushed to \
+for-next: <branch>" means the backport was submitted for that branch, \
+"Merged into: <branch>" means it was accepted there. kernel-source commits \
+are my changes to SUSE kernel branches: a commit adding a patch (its \
+subject is the upstream patch's) is a backport; "blacklist.conf:" commits \
+record upstream fixes deliberately not backported."""
+
 SYSTEM_PROMPT = """\
 You write the description of one item in an engineer's weekly work report \
 for the SUSE Labs mailing list. Each item is printed as a heading line \
@@ -39,17 +52,8 @@ lines are supporting evidence.
 unless they matter.
 - Plain text only: no markdown, bullets or line breaks.
 
-Glossary: "Bug" and bsc# are SUSE Bugzilla bugs. "SR#" is an Open Build \
-Service submit request; "submit to <project>" sends a package change \
-there, and openSUSE:Factory is the Tumbleweed distribution. "Committed" \
-is a package change in the Open Build Service. "needinfo" is a request \
-for information on a bug. Kernel CVE fixes are backported to SUSE kernel \
-branches (SL-16.0, SL-16.1, SLE15-SP7, fixes/linux-6.4, ...): "Pushed to \
-for-next: <branch>" means the backport was submitted for that branch, \
-"Merged into: <branch>" means it was accepted there. kernel-source commits \
-are my changes to SUSE kernel branches: a commit adding a patch (its \
-subject is the upstream patch's) is a backport; "blacklist.conf:" commits \
-record upstream fixes deliberately not backported."""
+""" + GLOSSARY
+
 
 class OllamaUnavailable(SourceError):
     """The server or model can't be used at all; no point trying further items."""
@@ -155,3 +159,80 @@ async def write_descriptions(
                 errors.append(str(exc))
                 break
     return results, errors
+
+
+# Changing the written report on request
+
+REVISE_PROMPT = """\
+You revise an engineer's weekly work report for the SUSE Labs mailing list. You get the report as it \
+is now and a change the engineer asks for. Return the complete revised report, and nothing else: no \
+introduction, no explanation, no code fences.
+
+Rules:
+- Make only the change asked for; leave everything else exactly as it is (the header line, the \
+[RED]/[YELLOW]/[GREEN] sections, the "- [Bug 123] title" heading lines, the order of the items).
+- Keep descriptions as plain text in past tense without a subject (no "I"), wrapped like the rest \
+of the report (at most {width} characters per line, continuation lines indented like the others).
+- Use only facts from the report itself and from the facts below. Never invent versions, branches, \
+causes, fixes or outcomes. If the change asks for something the facts don't support, leave that part \
+as it is.
+
+""" + GLOSSARY.replace("{", "{{").replace("}", "}}")
+
+
+def strip_fences(text: str) -> str:
+    """Models like to wrap the answer in ``` despite being told not to."""
+    lines = text.strip().splitlines()
+    if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+        lines = lines[1:-1]
+    return "\n".join(lines).strip("\n") + "\n"
+
+
+class Reviser:
+    """A conversation about the report: each ``revise(report, request)`` returns the whole revised report.
+    The report is sent as it is each time (with my own edits); earlier requests stay in the conversation."""
+
+    def __init__(self, cfg: OllamaConfig, facts: str = "", width: int = 76,
+                 transport: httpx.AsyncBaseTransport | None = None):
+        self.cfg = cfg
+        self.transport = transport
+        system = REVISE_PROMPT.format(width=width)
+        system += ("\n\nThe facts collected for each item:\n\n" + facts) if facts.strip() else \
+            "\n\nNo other facts are available: use only what the report says."
+        self.messages = [{"role": "system", "content": system}]
+        self.servers = ollama.Failover(cfg, cfg.model, transport)
+        self.num_ctx = cfg.num_ctx
+
+    async def revise(self, report: str, request: str) -> str:
+        await self.servers.start()
+        question = {"role": "user", "content": f"The report as it is now:\n\n{report.rstrip()}\n\n"
+                                               f"The change I want: {request.strip()}"}
+        async with httpx.AsyncClient(base_url=self.servers.url, timeout=self.cfg.timeout,
+                                     transport=self.transport) as client:
+            try:
+                if not self.num_ctx:  # the model's own maximum, as the backport assistant uses it
+                    resp = await self.servers.post(client, "/api/show", {"model": self.cfg.model})
+                    info = resp.json().get("model_info", {}) if resp.is_success else {}
+                    self.num_ctx = next((int(v) for k, v in info.items() if k.endswith(".context_length")), 32768)
+                resp = await self.servers.post(client, "/api/chat", {
+                    "model": self.cfg.model, "stream": False, "think": False,
+                    "options": {"temperature": self.cfg.temperature, "num_ctx": self.num_ctx},
+                    "messages": [*self.messages, question]})
+            except httpx.TransportError as exc:
+                raise SourceError(f"Ollama: cannot reach {self.servers.url}: {exc}") from exc
+        if resp.is_error:
+            try:
+                msg = resp.json().get("error", resp.status_code)
+            except ValueError:
+                msg = resp.status_code
+            raise SourceError(f"Ollama: {msg}")
+        try:
+            answer = strip_fences(resp.json()["message"]["content"])
+        except (KeyError, ValueError, TypeError) as exc:
+            raise SourceError(f"Ollama: unexpected answer from {self.cfg.model}") from exc
+        if not answer.strip():
+            raise SourceError(f"{self.cfg.model} returned an empty report; nothing changed")
+        # Later requests see this one and its answer (the report itself is sent fresh each time).
+        self.messages += [{"role": "user", "content": f"The change I want: {request.strip()}"},
+                          {"role": "assistant", "content": "(revised the report as asked)"}]
+        return answer

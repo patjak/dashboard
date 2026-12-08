@@ -102,3 +102,36 @@ def test_item_prompt_includes_my_comments():
                             ["Bisected it to foo().", "Patch sent upstream."])
     assert "My comments on the item this period (oldest first):\n- Bisected it to foo().\n- Patch sent upstream." in prompt
     assert "notes and comments" in ai.SYSTEM_PROMPT
+
+
+def test_the_reviser_returns_the_whole_report_and_keeps_the_conversation():
+    import asyncio
+    import json
+
+    import httpx
+
+    from dashboard import ai
+    from dashboard.config import OllamaConfig
+
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json={"model_info": {"q.context_length": 8192}})
+        body = json.loads(request.content)
+        sent.append(body)
+        report = body["messages"][-1]["content"].split("\n\n", 1)[1].rsplit("\n\nThe change I want:", 1)[0]
+        return httpx.Response(200, json={"message": {"content": f"```\n{report.replace('Fixed', 'Fixed fast')}\n```"}})
+
+    cfg = OllamaConfig(url="http://one:11434", model="m")
+    reviser = ai.Reviser(cfg, "Item: [Bug 1] Crash\n{not a format field}", 72, httpx.MockTransport(handler))
+    report = "work report - me - week 48\n\n[GREEN]\n\n- [Bug 1] Crash\n  Fixed it.\n"
+    assert asyncio.run(reviser.revise(report, "say it was fast")) == report.replace("Fixed", "Fixed fast")
+    first = sent[0]
+    assert first["options"]["num_ctx"] == 8192 and first["think"] is False and "format" not in first
+    system = first["messages"][0]["content"]
+    assert "at most 72 characters" in system and "{not a format field}" in system and "Glossary:" in system
+    asyncio.run(reviser.revise("edited by me\n", "shorter"))
+    second = sent[1]["messages"]
+    assert second[1]["content"] == "The change I want: say it was fast"  # the earlier request stays
+    assert second[-1]["content"].startswith("The report as it is now:\n\nedited by me")  # my edits are what's sent

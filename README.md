@@ -137,6 +137,16 @@ It also gets your **kernel-source history** for the period:
   filled before the AI starts writing, and `ctrl+k` shows or hides it.
   `dashboard report --ai` prints the same list to stderr.
 
+**Asking for changes:** when the AI has written the report, an input opens
+under it (`ctrl+a` opens it any time; Esc hides it). Type what you want
+changed, e.g. "make the CVE items shorter" or "say bug 123 waits for the
+customer", and press Enter. The model gets the report as it is now, your
+own edits included, and the facts the items were written from. It returns
+the whole report with only that change made, which replaces the draft; one
+`ctrl+z` in the report undoes it. Later requests continue the same
+conversation, so "shorter still" works. It's told not to add facts that
+aren't there, but check the result before sending.
+
 ```toml
 [ollama]
 url = "http://ollama.lan:11434"

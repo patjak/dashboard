@@ -276,12 +276,25 @@ class ReportScreen(Screen):
         padding: 0 1;
         color: $text-muted;
     }
+    ReportScreen #ask-box {
+        height: auto;
+        display: none;
+        padding: 0 1;
+        border-top: solid $accent;
+    }
+    ReportScreen #ask-box.shown {
+        display: block;
+    }
+    ReportScreen #ask-label {
+        color: $text-muted;
+    }
     """
     BINDINGS = [
         Binding("ctrl+s", "save", "Save .txt", priority=True),
         Binding("ctrl+r", "regenerate", "Regenerate", priority=True),
         Binding("ctrl+g", "regenerate(True)", "AI write", priority=True),
         Binding("ctrl+k", "toggle_kernel", "Kernel info", priority=True),
+        Binding("ctrl+a", "ask", "Ask AI", priority=True),
         Binding("ctrl+e", "email", "Email…", priority=True),
         Binding("escape", "close", "Close", priority=True),
     ]
@@ -294,6 +307,8 @@ class ReportScreen(Screen):
         self.path = report.report_path(config, period)
         self.saved_text: str | None = None
         self.loading = False
+        self.facts = ""  # what the AI was given for the items, for changing the report on request
+        self.reviser = None  # ai.Reviser: the conversation about changes, kept while the screen is open
 
     def compose(self) -> ComposeResult:
         yield Label(self.heading(), id="heading")
@@ -302,7 +317,66 @@ class ReportScreen(Screen):
             with Vertical(id="kernel-pane"):
                 yield Label("What the AI gets from kernel-source (read-only; ctrl+k hides it)")
                 yield TextArea(id="kernel-info", read_only=True, soft_wrap=True, show_line_numbers=False)
+        with Vertical(id="ask-box"):
+            yield Label("", id="ask-label")
+            yield Input(id="ask", placeholder="e.g. make the CVE items shorter; say bug 123 waits for the customer")
         yield Footer()
+
+    ASK_LABEL = "Ask the AI to change the report (Enter sends, ctrl+z in the report undoes, Esc hides this)"
+
+    def action_ask(self) -> None:
+        if self.loading:
+            return
+        if not self.config.ollama.enabled:
+            self.notify(f"Set model under [ollama] in {self.config.path}", title="AI writing is off",
+                        severity="warning")
+            return
+        self.query_one("#ask-label", Label).update(self.ASK_LABEL)
+        self.query_one("#ask-box").add_class("shown")
+        self.query_one("#ask", Input).focus()
+
+    def hide_ask(self) -> None:
+        self.query_one("#ask-box").remove_class("shown")
+        self.editor.focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "ask":
+            return
+        event.stop()
+        if not event.value.strip():
+            self.hide_ask()
+            return
+        if not self.loading:
+            self.revise(event.value)
+
+    @work(exclusive=True, exit_on_error=False)
+    async def revise(self, request: str) -> None:
+        """The model rewrites the report as asked; the result replaces the draft (ctrl+z undoes it)."""
+        from dashboard import ai
+
+        field, label = self.query_one("#ask", Input), self.query_one("#ask-label", Label)
+        if self.reviser is None:
+            self.reviser = ai.Reviser(self.config.ollama, self.facts, self.config.report.width)
+        self.loading = True
+        field.disabled = True
+        self.editor.read_only = True
+        label.update(f"{self.config.ollama.model} is changing the report: {request}")
+        try:
+            text = await self.reviser.revise(self.editor.text, request)
+        except Exception as exc:  # the draft stays as it was
+            logs.log.exception("changing the report failed")
+            self.notify(f"{exc}", title="The report wasn't changed", severity="error", timeout=20)
+            return
+        finally:
+            self.loading = False
+            self.editor.read_only = False
+            field.disabled = False
+            label.update(self.ASK_LABEL)
+        self.editor.replace(text, (0, 0), self.editor.document.end)  # one undo step
+        field.value = ""
+        field.focus()
+        self.notify("Changed. Check it against the facts; ctrl+z in the report undoes it.",
+                    title=self.config.ollama.model)
 
     def heading(self) -> str:
         text = f"Report for {self.period.label}  →  {self.path}"
@@ -418,8 +492,9 @@ class ReportScreen(Screen):
             self.editor.text = f"{model} is writing item {done + 1} of {total}…"
 
         try:
+            facts = []
             text, errors = await report.generate(self.config, self.store, self.period, use_ai, progress,
-                                                 self.show_kernel_info)
+                                                 self.show_kernel_info, facts.append)
         except Exception as exc:  # keep the draft and the app; say what went wrong
             logs.log.exception("building the report failed")
             self.editor.text = before
@@ -433,7 +508,9 @@ class ReportScreen(Screen):
         for error in errors:
             self.notify(error, title="Report incomplete", severity="error", timeout=10)
         if use_ai:
+            self.facts, self.reviser = "".join(facts), None  # a new report: a new conversation about it
             self.notify("Check the AI's wording against the facts before sending.", title=model)
+            self.action_ask()
 
     def action_regenerate(self, use_ai: bool = False) -> None:
         if self.loading:
@@ -459,6 +536,9 @@ class ReportScreen(Screen):
         self.notify(f"Saved {self.path}")
 
     def action_close(self) -> None:
+        if self.query_one("#ask-box").has_class("shown") and not self.loading:  # Esc: hide the prompt first
+            self.hide_ask()
+            return
         if self.loading or self.editor.text == self.saved_text:
             self.dismiss()
             return

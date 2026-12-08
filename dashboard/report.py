@@ -380,14 +380,18 @@ def item_context(store: Store, entry: Entry, cached: dict[str, Item]) -> list[st
 
 
 async def describe_with_ai(config: Config, store: Store, entries: list[Entry],
-                           progress: Callable[[int, int], None] | None = None) -> list[str]:
-    """Fill in ``Entry.description`` using Ollama. Returns errors."""
+                           progress: Callable[[int, int], None] | None = None,
+                           facts: Callable[[str], None] | None = None) -> list[str]:
+    """Fill in ``Entry.description`` using Ollama. Returns errors. ``facts`` gets what the model was
+    given for the items (for changing the report on request later)."""
     cached = cached_items(store)
     prompts = [
         (e.ref or e.title, ai.item_prompt(e.ref, e.title, e.rating, e.actions, e.notes,
                                           item_context(store, e, cached), e.comments, e.kernel, e.commits))
         for e in entries
     ]
+    if facts:
+        facts("\n\n".join(prompt for _, prompt in prompts))
     descriptions, errors = await ai.write_descriptions(config.ollama, prompts, progress)
     for i, text in descriptions.items():
         entries[i].description = text
@@ -396,7 +400,8 @@ async def describe_with_ai(config: Config, store: Store, entries: list[Entry],
 
 async def generate(config: Config, store: Store, period: Period, use_ai: bool = False,
                    progress: Callable[[int, int], None] | None = None,
-                   kernel_info: Callable[[str], None] | None = None) -> tuple[str, list[str]]:
+                   kernel_info: Callable[[str], None] | None = None,
+                   facts: Callable[[str], None] | None = None) -> tuple[str, list[str]]:
     """Build the report text for ``period``. Returns (text, errors).
 
     With ``use_ai``, an Ollama model writes each item's description; items it
@@ -420,6 +425,6 @@ async def generate(config: Config, store: Store, period: Period, use_ai: bool = 
             note = "kernel-source isn't set up ([kernel] repo and user), so nothing is passed."
         if kernel_info:
             kernel_info(kernel_summary(entries, period, note))
-        errors += await describe_with_ai(config, store, entries, progress)
+        errors += await describe_with_ai(config, store, entries, progress, facts)
         entries = [e for e in entries if not e.ai_only or e.description]
     return render(entries, period, config.report.header, config.report.name, config.report.width), errors
