@@ -717,3 +717,7 @@ needs an agent there.
 ```sh
 python3 -m pytest
 ```
+
+## License
+
+GPL-2.0-only; see [LICENSE](LICENSE).
