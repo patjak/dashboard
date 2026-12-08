@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -1103,6 +1104,8 @@ class ScreenUi:
 
     def log(self, text: str, style: str = "") -> None:
         self.screen.query_one(RichLog).write(Text(text, style=style))
+        if text.strip() and hasattr(self.screen, "step"):
+            self.screen.step(text.strip())
 
     async def ask(self, question: str, choices: list[tuple[str, str]], default: str) -> str:
         self.log(question, "yellow")  # the dialog goes away; the question (often an error) stays in the log
@@ -1172,7 +1175,17 @@ class BackportScreen(Screen):
     BackportScreen #prompt-label {
         color: $text-muted;
     }
+    BackportScreen #activity {
+        height: 1;
+        padding: 0 1;
+        background: $boost;
+        display: none;
+    }
+    BackportScreen #activity.busy {
+        display: block;
+    }
     """
+    SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
     BINDINGS = [Binding("escape", "close", "Close / abort")]
 
     def __init__(self, config: Config, request: dict):
@@ -1181,6 +1194,9 @@ class BackportScreen(Screen):
         self.request = request
         self.running = False
         self._prompt: asyncio.Future | None = None  # waiting for a line typed under the log
+        self.started = self.step_started = time.monotonic()
+        self.step_text = "starting…"
+        self.ticks = 0
 
     def compose(self) -> ComposeResult:
         branch = self.request["branch"]
@@ -1190,7 +1206,32 @@ class BackportScreen(Screen):
         with Vertical(id="prompt-box"):
             yield Label("", id="prompt-label")
             yield Input(id="prompt")
+        yield Static("", id="activity")
         yield Footer()
+
+    def step(self, text: str) -> None:
+        """A log line: what it's doing now."""
+        self.step_text = " ".join(text.split())
+        self.step_started = time.monotonic()
+
+    def busy(self) -> bool:
+        """Working, rather than waiting for me (a question, a viewer, the input under the log)."""
+        return self.running and self.app.screen is self and self._prompt is None
+
+    def show_activity(self) -> None:
+        bar = self.query_one("#activity", Static)
+        busy = self.busy()
+        bar.set_class(busy, "busy")
+        if not busy:
+            return
+        self.ticks += 1
+        now = time.monotonic()
+        clock = lambda s: f"{int(s) // 60}:{int(s) % 60:02d}"  # noqa: E731
+        times = f"  {clock(now - self.step_started)}  (total {clock(now - self.started)})"
+        width = max(20, self.size.width - len(times) - 6)
+        text = self.step_text if len(self.step_text) <= width else self.step_text[:width - 1] + "…"
+        bar.update(Text.assemble((self.SPINNER[self.ticks % len(self.SPINNER)] + " ", "bold cyan"), text,
+                                 (times, "dim")))
 
     async def prompt(self, question: str) -> str:
         """Ask for a line in the input under the log; "" when the user is done (empty line or Esc)."""
@@ -1217,10 +1258,12 @@ class BackportScreen(Screen):
         self.ui = ScreenUi(self, self.config.kernel.viewer, self.config.kernel.diff_viewer, self.config.kernel.editor,
                            ollama=self.config.ollama)
         self.worker = self.run_backport()
+        self.set_interval(0.2, self.show_activity)
 
     @work(exclusive=True, exit_on_error=False)
     async def run_backport(self) -> None:
         self.running = True
+        self.started = self.step_started = time.monotonic()
         r = self.request
         porter = backport.Backporter(self.config.kernel, r["branch"], self.ui, r["refs"] or "git-fixes",
                                      r["mainline"], ollama=self.config.ollama)

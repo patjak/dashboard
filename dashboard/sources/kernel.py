@@ -5,6 +5,8 @@ For each CVE in a bug assigned to me and each relevant branch:
 - merged: ``origin/<branch>`` has a patch with ``References: … CVE-…`` (or a
   blacklist.conf entry for it)
 - pushed: only ``origin/users/<me>/<branch>/for-next`` has it
+- local: only my local work branch (``<branch>-for-next``, where the backport
+  helper commits) has it: backported, waiting to be pushed
 - needed / maybe: scripts/check-kernel-fix asks for a backport and neither
   ref has it yet
 
@@ -229,6 +231,16 @@ async def for_next_branches(cfg: KernelConfig) -> dict[str, str]:
     return refs
 
 
+async def local_branches(cfg: KernelConfig) -> dict[str, str]:
+    """branch -> my local work branch, e.g. "SL-16.1" -> "refs/heads/SL-16.1-for-next"."""
+    suffix = cfg.branch_suffix
+    if not suffix:
+        return {}
+    out = await run(cfg, "git", "for-each-ref", "--format=%(refname)", "refs/heads/")
+    return {ref[len("refs/heads/"):-len(suffix)]: ref for ref in out.split()
+            if ref.endswith(suffix) and len(ref) > len("refs/heads/") + len(suffix)}
+
+
 async def existing_refs(cfg: KernelConfig, refs: list[str]) -> set[str]:
     out = await run(cfg, "git", "for-each-ref", "--format=%(refname:short)", *(f"refs/remotes/{r}" for r in refs))
     return set(out.split())
@@ -279,7 +291,7 @@ async def merged_date(cfg: KernelConfig, commit: str, branch_ref: str) -> str:
 
 # Putting it together
 
-STATE_ORDER = ("needed", "maybe", "pushed", "merged")
+STATE_ORDER = ("needed", "maybe", "local", "pushed", "merged")
 # Does the upstream commit apply to the branch? (dashboard.sources.applytest; "" = not tried)
 APPLIES = {"clean": "applies cleanly", "fuzz": "applies with fuzz (its context needs refreshing)",
            "conflicts": "doesn't apply as it is",
@@ -299,19 +311,22 @@ def stale(checked_at: str, hours: float) -> bool:
 
 
 async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = False,
-                 progress=None) -> list[str]:
+                 progress=None, branches_only: bool = False) -> list[str]:
     """Refresh tracking for ``cves`` ({cve: {"bug": ..., "title": ...}}). Returns errors.
 
     ``progress(text, done, total)`` is called before each step: the fetch, each
-    check-kernel-fix run, and checking the branches.
+    check-kernel-fix run, and checking the branches. ``branches_only``: just the
+    branch states from the refs as they are (e.g. after a backport): no fetch,
+    no check-kernel-fix, no apply test.
     """
     def due(cve: str) -> bool:
         row = store.cve(cve) or {}
         hours = cfg.refresh_hours if row.get("mine", 1) else cfg.watch_refresh_hours
         return force or stale(row.get("checked_at", ""), hours)
 
-    todo = [c for c in cves if due(c)] if cfg.check_script else []
-    total = int(cfg.fetch) + len(todo) + 1
+    todo = [c for c in cves if due(c)] if cfg.check_script and not branches_only else []
+    fetch = cfg.fetch and not branches_only
+    total = int(fetch) + len(todo) + 1
     step = 0
 
     def say(text: str) -> None:
@@ -319,7 +334,7 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
             progress(text, step, total)
 
     errors: list[str] = []
-    if cfg.fetch:
+    if fetch:
         say("git fetch origin…")
         await askpass.ensure_ssh_agent()  # asks for the key's passphrase once, in the dashboard
         try:
@@ -351,11 +366,13 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
 
     say("checking branches…")
     for_next = await for_next_branches(cfg)
-    in_for_next = await refs_with_cves(cfg, list(for_next.values()), set(cves))
+    local = await local_branches(cfg)
+    found = await refs_with_cves(cfg, [*for_next.values(), *local.values()], set(cves))
+    in_for_next = {ref: found.get(ref, set()) for ref in for_next.values()}
 
     candidates: dict[str, set[str]] = {cve: set() for cve in cves}
-    for branch, ref in for_next.items():
-        for cve in in_for_next.get(ref, ()):
+    for branch, ref in [*for_next.items(), *local.items()]:
+        for cve in found.get(ref, ()):
             candidates[cve].add(branch)
     for cve in cves:
         check = checks.get(cve, CheckResult())
@@ -375,6 +392,7 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
             prev = previous.get(branch, {})
             fn_ref = for_next.get(branch)
             pushed = fn_ref is not None and cve in in_for_next.get(fn_ref, set())
+            backported = branch in local and cve in found.get(local[branch], set())
             merged = cve in in_origin.get(f"origin/{branch}", set())
             row = {"branch": branch, "pushed_at": prev.get("pushed_at", ""), "merged_at": prev.get("merged_at", ""),
                    **{k: prev.get(k, "") for k in APPLY_FIELDS}}
@@ -391,6 +409,8 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
                 row["state"] = "merged"
             elif pushed:
                 row["state"] = "pushed"
+            elif backported:
+                row["state"] = "local"
             elif branch in check.needed:
                 row["state"] = check.needed[branch]
             else:
@@ -399,7 +419,8 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
             rows.append(row)
         all_rows[cve] = rows
     try:
-        errors += await test_applies(cfg, all_rows, checks, say)
+        if not branches_only:
+            errors += await test_applies(cfg, all_rows, checks, say)
     except (SourceError, OSError) as exc:
         errors.append(f"couldn't check whether the CVEs' commits apply: {exc}")
     for cve, rows in all_rows.items():
@@ -511,7 +532,7 @@ async def history(cfg: KernelConfig, start: datetime, end: datetime) -> list[Ker
 
 # Display
 
-STATE_STYLES = {"needed": "bold red", "maybe": "yellow", "pushed": "cyan", "merged": "green"}
+STATE_STYLES = {"needed": "bold red", "maybe": "yellow", "local": "magenta", "pushed": "cyan", "merged": "green"}
 
 
 def overall_state(states: list[str]) -> str:

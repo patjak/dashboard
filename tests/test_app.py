@@ -538,3 +538,47 @@ def test_backport_errors_are_kept_for_later(monkeypatch, tmp_path):
     assert "OBS: Something broke" in shown
     assert "Backport to SL-16.0: Rebasing SL-16.0-for-next failed at abc123" in shown
     assert "just so you know" not in shown
+
+
+def test_the_backport_screen_shows_what_it_is_doing(monkeypatch, tmp_path):
+    import asyncio
+
+    from textual.widgets import Static
+
+    from dashboard import screens
+    from dashboard.app import Dashboard
+    from dashboard.config import load_config
+    from dashboard.store import Store
+
+    class SlowPorter:
+        def __init__(self, cfg, branch, ui, *args, **kwargs):
+            self.ui = ui
+
+        async def backport(self, commits):
+            self.ui.log("git fetch origin…")
+            await asyncio.sleep(60)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(screens.backport, "Backporter", SlowPorter)
+    app = Dashboard(load_config(tmp_path / "config.toml"), Store(":memory:"))
+
+    async def run():
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            screen = screens.BackportScreen(app.config, {"branch": "SL-16.0", "commits": ["x"], "refs": "",
+                                                         "mainline": ""})
+            app.push_screen(screen)
+            await pilot.pause(0.5)
+            bar = screen.query_one("#activity", Static)
+            working = bar.has_class("busy"), str(bar.render())
+            app.push_screen(screens.ChoiceScreen("Which?", [("a", "a")], "a"))  # waiting for me: hidden
+            await pilot.pause(0.5)
+            waiting = bar.has_class("busy")
+            screen.workers.cancel_all()
+            return working, waiting
+
+    (busy, text), waiting = asyncio.run(run())
+    assert busy and "git fetch origin…" in text and "(total 0:00)" in text
+    assert not waiting

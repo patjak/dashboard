@@ -1209,25 +1209,26 @@ class Backporter:
     async def side_by_side(self, ws, sha: str, patch_path: Path) -> None:
         """Compare the suggestion with the original, two columns, read-only.
 
-        View 2 (the default) puts the upstream file with the fix next to the SUSE file with the
+        View 1 (the default) puts the upstream file with the fix next to the SUSE file with the
         adapted patch: does the result do what the fix does upstream?
         """
-        views = [("2", "fix in both kernels: upstream with the fix | SUSE with the adapted patch"),
-                 ("1", "patch vs patch: upstream patch | adapted patch"),
+        views = [("1", "fix in both kernels: upstream with the fix | SUSE with the adapted patch"),
+                 ("2", "patch vs patch: upstream patch | adapted patch"),
                  ("3", "what it does to SUSE: SUSE before | SUSE after"), ("b", "back")]
-        view = await self.ask("Compare side by side", views, "2")
-        if view == "b":
+        key = await self.ask("Compare side by side", views, "1")
+        if key == "b":
             return
+        view = {"1": "fix", "2": "patches", "3": "suse"}[key]
         root = self.scratch / "side-by-side"
         shutil.rmtree(root, ignore_errors=True)
-        if view == "1":
+        if view == "patches":
             # The patch's own name (….patch): viewers pick their syntax highlighting by extension.
             name = patch_path.name if patch_path.suffix in (".patch", ".diff") else f"{patch_path.name}.patch"
             pairs = [(name, ws.work / "upstream.patch", patch_path)]
             sides = ("upstream", "adapted")
         else:
             pairs = [(f.path, None, None) for f in ws.files]
-            sides = ("upstream-fix", "suse-adapted") if view == "2" else ("suse-before", "suse-after")
+            sides = ("upstream-fix", "suse-adapted") if view == "fix" else ("suse-before", "suse-after")
         if len(pairs) > 1:
             files = [(str(i), path) for i, (path, _, _) in enumerate(pairs, 1)]
             key = await self.ask("Which file?", files + [("a", "all, one after another")], "1")
@@ -1235,14 +1236,14 @@ class Backporter:
                 pairs = [pairs[int(key) - 1]]
         for path, left_src, right_src in pairs:
             left, right = root / sides[0] / Path(path).name, root / sides[1] / Path(path).name
-            if view != "1":
+            if view != "patches":
                 left, right = root / sides[0] / path, root / sides[1] / path
             for target in (left, right):
                 target.parent.mkdir(parents=True, exist_ok=True)
-            if view == "1":
+            if view == "patches":
                 left.write_text(left_src.read_text(errors="replace"))
                 right.write_text(right_src.read_text(errors="replace"))
-            elif view == "2":
+            elif view == "fix":
                 code, text = await run(self.linux, "git", "show", f"{sha}:{path}")
                 left.write_text(text if code == 0 else "")  # a file the adaptation added
                 right.write_text((ws.b / path).read_text(errors="replace") if (ws.b / path).exists() else "")

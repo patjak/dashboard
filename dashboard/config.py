@@ -70,7 +70,8 @@ emails = []              # more author emails of mine; each repo's user.email is
 
 [kernel]
 # CVE backport tracking in a kernel-source checkout. For each CVE in a bug
-# assigned to me: "pushed" once it is in origin/users/<user>/<branch>/for-next,
+# assigned to me: "local" once it is in my local <branch>-for-next (backported,
+# not pushed yet), "pushed" once it is in origin/users/<user>/<branch>/for-next,
 # "merged" once origin/<branch> has it, "needed" where scripts/check-kernel-fix
 # says a backport is still required.
 repo = "~/suse/kernel/kernel-source"

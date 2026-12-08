@@ -315,3 +315,25 @@ def test_cve_deadlines(tmp_path):
     assert items[1].extra["deadline"]["state"] == "ok" and items[1].attention
     store.set_cve_branches("CVE-2026-1002", [{"branch": "SL-16.0", "state": "needed"}])
     assert kernel.cve_items(store, "https://bz", today)[0].extra["deadline"]["state"] == "late"
+
+
+def test_a_backport_in_my_local_work_branch_shows_as_local(tmp_path):
+    """Backported into <branch>-for-next but not pushed: "local", read right away without a fetch or the script."""
+    clone = make_repos(tmp_path)
+    cfg = KernelConfig(repo=str(clone), user="me")
+    store = Store(":memory:")
+    cves = {"CVE-2026-3333": {"bug": "3", "title": "t"}, "CVE-2026-2222": {"bug": "2", "title": "t"}}
+    assert asyncio.run(kernel.update(cfg, store, cves)) == []
+    assert {r["branch"]: r["state"] for r in store.cve_branches("CVE-2026-3333")} == {"SLE15-SP7": "needed"}
+
+    git(clone, "checkout", "-q", "-b", "SLE15-SP7-for-next")
+    add_patch(clone, "c.patch", "CVE-2026-3333", "2026-12-07T22:38:13+01:00")
+    git(clone, "checkout", "-q", "SL-16.0")
+    assert not (clone / "scripts").exists()  # committed into the work branch: the script can't run now
+    git(clone, "remote", "set-url", "origin", str(tmp_path / "gone"))  # nor can a fetch
+    assert asyncio.run(kernel.update(cfg, store, cves, force=True, branches_only=True)) == []
+    assert {r["branch"]: r["state"] for r in store.cve_branches("CVE-2026-3333")} == {"SLE15-SP7": "local"}
+    assert {r["branch"]: r["state"] for r in store.cve_branches("CVE-2026-2222")} == {"SL-16.1": "pushed"}
+    item = {i.id: i for i in kernel.cve_items(store, "https://bz")}["CVE-2026-3333"]
+    assert item.status == "local" and not item.attention
+    assert item.extra["not_handled"] == ["SLE15-SP7 local"]  # not pushed: can't be marked as handled yet

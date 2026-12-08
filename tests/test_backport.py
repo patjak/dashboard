@@ -875,18 +875,18 @@ def test_hunk_in_a_missing_function_is_not_adapted(tmp_path):
 def test_side_by_side_views(world):
     right = {"file": "drivers/bar.c", "old": OLD5, "new": "bar line number 5 fixed\n", "why": "w"}
     replies = [FakeOllama.call("propose_edits", edits=[right], note="n")]
-    answers = ["i", "", "s", "2", "s", "1", "s", "3", "s", "b", "c"]
+    answers = ["i", "", "s", "1", "s", "2", "s", "3", "s", "b", "c"]
     porter, ui, _ = ai_porter(world, replies, answers)
     outcomes = asyncio.run(porter.backport([world["b"]]))
     assert [o.result for o in outcomes] == ["adapted"]
     view_menu = next(q for q in ui.questions if q[0] == "Compare side by side")
-    assert view_menu[1] == ["2", "1", "3", "b"]  # "fix in both kernels" first
-    (t2, l2, r2, mode2), (t1, l1, r1, _), (t3, l3, r3, _) = ui.compared
-    # 2: upstream with the fix | SUSE with the adapted patch
-    assert t2 == "drivers/bar.c: upstream-fix | suse-adapted"
-    assert "bar line number 5 fixed" in l2 and "bar line number 5 fixed" in r2 and mode2 == 0o444
-    # 1: the two patches
-    assert t1.endswith(".patch: upstream | adapted") and "-bar line number 5\n" in l1 and f"-{OLD5}" in r1
+    assert view_menu[1] == ["1", "2", "3", "b"]  # in order; "fix in both kernels" first
+    (t1, l1, r1, mode1), (t2, l2, r2, _), (t3, l3, r3, _) = ui.compared
+    # 1: upstream with the fix | SUSE with the adapted patch
+    assert t1 == "drivers/bar.c: upstream-fix | suse-adapted"
+    assert "bar line number 5 fixed" in l1 and "bar line number 5 fixed" in r1 and mode1 == 0o444
+    # 2: the two patches
+    assert t2.endswith(".patch: upstream | adapted") and "-bar line number 5\n" in l2 and f"-{OLD5}" in r2
     # 3: SUSE before | after
     assert t3 == "drivers/bar.c: suse-before | suse-after" and OLD5 in l3 and OLD5 not in r3
 

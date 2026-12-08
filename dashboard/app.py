@@ -504,6 +504,22 @@ class Dashboard(App):
         self.populate_all()
         self.update_subtitle()
 
+    @work(group="cve-states", exclusive=True, exit_on_error=False)
+    async def update_cve_states(self) -> None:
+        """The CVEs' branch states from the refs as they are (after a backport: "local"); no fetch, no
+        check-kernel-fix."""
+        if not self.config.kernel.enabled or not self.store.cves():
+            return
+        cves = {row["cve"]: {"bug": row["bug"], "title": row["title"]} for row in self.store.cves()}
+        try:
+            async with self.kernel_lock:  # after a running CVE check
+                errors = await kernel.update(self.config.kernel, self.store, cves, branches_only=True)
+        except Exception as exc:
+            errors = [f"{type(exc).__name__}: {exc}"]
+        for error in errors[:2]:
+            self.notify(error, title="CVE states", severity="error", timeout=20)
+        self.populate_all()
+
     def action_mark_handled(self) -> None:
         item = self.selected()
         if not isinstance(item, Item) or item.source != "cves":
@@ -1247,6 +1263,7 @@ class Dashboard(App):
         def done(_: None) -> None:
             self.gitfix_selected.clear()
             self.update_gitfix_states()
+            self.update_cve_states()
 
         self.push_screen(BackportDialog(plan, self.config.kernel.branch_suffix, fixes), start)
 

@@ -161,7 +161,8 @@ For every CVE in an open bug assigned to me, the CVEs tab shows per branch:
 
 | State | Meaning |
 |-------|---------|
-| needed | `scripts/check-kernel-fix` asks for a backport, nothing pushed yet (`maybe` for "might need") |
+| needed | `scripts/check-kernel-fix` asks for a backport, nothing done yet (`maybe` for "might need") |
+| local | your local `<branch>-for-next` has it (backported, waiting for you to push it) |
 | pushed | `origin/users/<me>/<branch>/for-next` has the fix, `origin/<branch>` doesn't yet |
 | merged | `origin/<branch>` has it |
 
@@ -170,7 +171,10 @@ entry for the CVE. Every check starts with `git fetch origin` (ssh in batch mode
 so it fails instead of prompting). Only refs are read; the checkout and its
 branches are never touched. `check-kernel-fix` takes 10–20 s per CVE, so its
 result is cached for `refresh_hours`. The check runs after a Bugzilla refresh
-at most hourly. `c` checks now and re-runs the script.
+at most hourly. `c` checks now and re-runs the script. When a backport
+finishes, the states are read again right away (from the refs, no fetch), so a
+fix you just backported shows as `local`. "Mark handled" still needs every
+branch pushed or merged.
 
 **Does it apply?** Each branch that still needs the fix also shows whether the
 upstream commit from `check-kernel-fix` applies there, e.g. `SL-16.1 needed
@@ -496,14 +500,18 @@ The failure menu has three extra helpers:
   - **Reviewed.** You see the result and the change against the upstream
     patch, then commit, edit by hand, retry with a hint, or discard.
     Nothing is committed without you.
+  - **Progress:** while the backport works (a fetch, applying the series, the
+    AI), a line at the bottom of its screen shows a spinner, the current step
+    and how long it and the whole run have taken. It's hidden while the
+    backport waits for you.
   - **Side by side.** In the review, `(s) side by side` compares the suggestion
     with the original in `diff_viewer` (default `nvim -R -O {left} {right}`:
     both files as they are, read-only, with no lines inserted to align them;
     `nvim -d -R {left} {right}` gives an aligned diff instead). There are
     three views:
-    1. upstream patch | adapted patch;
-    2. upstream file with the fix | SUSE file with the adapted patch (the
+    1. upstream file with the fix | SUSE file with the adapted patch (the
        default);
+    2. upstream patch | adapted patch;
     3. SUSE before | after.
 
     The files are read-only copies, so editing them changes nothing. Without a
