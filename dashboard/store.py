@@ -41,14 +41,7 @@ CREATE TABLE IF NOT EXISTS topic_events (
     title    TEXT NOT NULL,
     text     TEXT NOT NULL
 );
--- Bugs and packages I chose to follow (imported from the old dashboard).
-CREATE TABLE IF NOT EXISTS tracked (
-    key   TEXT PRIMARY KEY,
-    ref   TEXT NOT NULL,
-    title TEXT NOT NULL DEFAULT '',
-    added TEXT NOT NULL
-);
--- Kernel git fixes backported per release (imported from the old dashboard).
+-- Git-fixes hidden on the Git-fixes tab (status 'HIDDEN'), per commit and branch.
 CREATE TABLE IF NOT EXISTS gitfixes (
     hash    TEXT NOT NULL,
     release TEXT NOT NULL,
@@ -113,6 +106,7 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self.db.execute("DROP TABLE IF EXISTS tracked")  # filled only by the old dashboard's import, now gone
         self._add_columns("cves", {"mine": "INTEGER NOT NULL DEFAULT 1", "released_at": "TEXT NOT NULL DEFAULT ''",
                                    "handled_at": "TEXT NOT NULL DEFAULT ''", "deadline": "TEXT NOT NULL DEFAULT ''"})
         self._add_columns("cve_branches", dict.fromkeys(("applies", "applies_commit", "applies_base", "applies_at"),
@@ -155,12 +149,6 @@ class Store:
             if created is None:
                 self._topic_event(cur.lastrowid, title, "Started")
         return self.topic(cur.lastrowid)
-
-    def find_topic(self, title: str, created: str) -> Topic | None:
-        row = self.db.execute(
-            "SELECT * FROM topics WHERE title = ? AND created = ?", (title, created)
-        ).fetchone()
-        return Topic(**dict(row)) if row else None
 
     def update_topic(self, topic_id: int, **fields) -> None:
         allowed = {k: v for k, v in fields.items() if k in ("title", "status", "notes")}
@@ -209,11 +197,6 @@ class Store:
             )
         return self.journal_entry(cur.lastrowid)
 
-    def has_journal(self, ts: str, item_key: str, text: str) -> bool:
-        return self.db.execute(
-            "SELECT 1 FROM journal WHERE ts = ? AND item_key = ? AND text = ?", (ts, item_key, text)
-        ).fetchone() is not None
-
     def journal_entry(self, entry_id: int) -> JournalEntry | None:
         row = self.db.execute("SELECT * FROM journal WHERE id = ?", (entry_id,)).fetchone()
         return JournalEntry(**dict(row)) if row else None
@@ -261,29 +244,7 @@ class Store:
                 (key, note),
             )
 
-    # Tracked items and git fixes
-
-    def track(self, key: str, ref: str, title: str = "", added: str | None = None) -> bool:
-        """Remember an item; an existing one only gets a missing title filled in. True if new."""
-        with self.db:
-            cur = self.db.execute(
-                "INSERT OR IGNORE INTO tracked (key, ref, title, added) VALUES (?, ?, ?, ?)",
-                (key, ref, title, added or now()),
-            )
-            if not cur.rowcount and title:
-                self.db.execute("UPDATE tracked SET title = ? WHERE key = ? AND title = ''", (title, key))
-        return bool(cur.rowcount)
-
-    def tracked(self) -> list[dict]:
-        return [dict(r) for r in self.db.execute("SELECT * FROM tracked ORDER BY added")]
-
-    def add_gitfix(self, hash: str, release: str, subject: str, date: str, status: str) -> bool:
-        with self.db:
-            cur = self.db.execute(
-                "INSERT OR IGNORE INTO gitfixes (hash, release, subject, date, status) VALUES (?, ?, ?, ?, ?)",
-                (hash, release, subject, date, status),
-            )
-        return bool(cur.rowcount)
+    # Hidden git-fixes
 
     def hidden_gitfixes(self) -> set[tuple[str, str]]:
         """(first 12 digits of the commit, branch) of fixes hidden on the Git-fixes tab."""

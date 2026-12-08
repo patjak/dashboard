@@ -180,18 +180,3 @@ async def activity(cfg: BugzillaConfig, start: datetime, end: datetime) -> list[
                 activities += history_activities(bugs[entry["id"]], entry.get("history", []), cfg.email, start, end)
     return activities
 
-
-async def summaries(cfg: BugzillaConfig, ids: list[int]) -> dict[int, str]:
-    """Bug summaries by id. Bugs that can't be seen are left out."""
-    out: dict[int, str] = {}
-    async with httpx.AsyncClient(base_url=cfg.url, headers={"Accept": "application/json"}, timeout=60) as client:
-        for i in range(0, len(ids), BATCH):
-            # permissive: skip bugs I may not see instead of failing the whole batch.
-            params = [("api_key", cfg.api_key), ("include_fields", "id,summary"), ("permissive", "1"),
-                      *(("id", str(b)) for b in ids[i:i + BATCH])]
-            resp = await get_with_retry(client, "/rest/bug", params=params)
-            data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-            if resp.is_error or data.get("error"):
-                raise SourceError(f"Bugzilla: {data.get('message') or resp.status_code}")
-            out.update((b["id"], b.get("summary", "")) for b in data.get("bugs", []))
-    return out

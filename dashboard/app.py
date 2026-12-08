@@ -19,7 +19,7 @@ from textual.containers import VerticalScroll
 from textual.content import Content
 from textual.widgets import DataTable, Footer, Header, Input, Static, TabbedContent, TabPane
 
-from dashboard import askpass, backport, doctor, legacy, locks, logs, mail, report, settings
+from dashboard import askpass, backport, doctor, locks, logs, mail, report, settings
 from dashboard.config import CONFIG_PATH, DATA_DIR, Config, load_config
 from dashboard.models import TOPIC_STATUSES, Item, JournalEntry, Topic, report_label
 from dashboard.screens import (
@@ -1454,38 +1454,6 @@ def run_doctor(config: Config) -> int:
     return 1 if any(f.status == "fail" for f in findings) else 0
 
 
-def run_import(config: Config, store: Store, args: argparse.Namespace) -> int:
-    if not args.xml.exists():
-        print(f"{args.xml} not found", file=sys.stderr)
-        return 1
-    data = legacy.parse(args.xml)
-    titles: dict[str, str] = {}
-    bug_ids = [int(i.key.split(":")[1]) for i in data.items if i.kind == "bug"]
-    if bug_ids and not args.no_fetch and config.bugzilla.enabled:
-        print(f"Fetching {len(bug_ids)} bug summaries from Bugzilla…", file=sys.stderr)
-        try:
-            found = asyncio.run(bugzilla.summaries(config.bugzilla, bug_ids))
-            titles = {f"bugzilla:{bug_id}": summary for bug_id, summary in found.items()}
-        except Exception as exc:
-            print(f"warning: no bug summaries ({exc}); bugs are imported without titles", file=sys.stderr)
-    if args.dry_run:
-        # Import into an in-memory copy to report exactly what a real run would add.
-        target = Store(":memory:")
-        store.db.backup(target.db)
-    else:
-        target = store
-    stats = legacy.import_into(target, data, titles)
-    verb = "Would add" if args.dry_run else "Added"
-    print(f"{verb} {stats.topics} topics ({stats.done_topics} as done, idle for {legacy.ACTIVE_WEEKS}+ weeks), "
-          f"{stats.tracked} tracked bugs/packages, {stats.journal} journal entries, {stats.gitfixes} git fixes.")
-    if len(titles) < len(bug_ids) and titles:
-        print(f"{len(bug_ids) - len(titles)} bugs had no visible summary.")
-    if data.skipped:
-        print(f"Skipped {data.skipped} entries without a usable date or text.")
-    print(f"{args.xml} was not modified.")
-    return 0
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="dashboard", description="Track Bugzilla bugs, Jira issues, OBS packages and personal topics."
@@ -1512,10 +1480,6 @@ def main() -> None:
     bp.add_argument("--no-fetch", action="store_true", help="skip git fetch origin")
     commands.add_parser("doctor", help="check that everything the dashboard depends on works")
     commands.add_parser("clean", help="free the backport scratch directory (expanded kernel trees)")
-    imp = commands.add_parser("import-legacy", help="import the old dashboard's ~/.dashboard.xml (read only)")
-    imp.add_argument("--xml", type=Path, default=Path.home() / ".dashboard.xml", help="old storage file")
-    imp.add_argument("--dry-run", action="store_true", help="show what would be imported without writing")
-    imp.add_argument("--no-fetch", action="store_true", help="don't fetch bug summaries from Bugzilla")
     args = parser.parse_args()
 
     logs.setup()
@@ -1534,8 +1498,6 @@ def main() -> None:
             sys.exit(run_doctor(config))
         if args.command == "clean":
             sys.exit(run_clean(config))
-        if args.command == "import-legacy":
-            sys.exit(run_import(config, store, args))
         lock_path = args.db.parent / "dashboard.lock"
         lock = locks.try_lock(lock_path)
         app = Dashboard(config, store, other_instance="" if lock is not None else locks.holder(lock_path) or "?",

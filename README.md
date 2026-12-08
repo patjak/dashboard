@@ -630,21 +630,6 @@ so the dashboard shows data immediately and works offline.
 
 Row markers: `★` pinned, `!` needs attention, `✎` has a note.
 
-## Importing the old dashboard
-
-`dashboard import-legacy` copies the old dashboard's `~/.dashboard.xml` into
-the SQLite database. The XML file is only read, never written. Add `--dry-run`
-to see the counts first.
-
-- Dated entries on bugs, topics and packages become journal entries, so they
-  appear in the reports for the weeks they were written.
-- Bugs and packages go into a `tracked` table. Bug titles are fetched from
-  Bugzilla (`--no-fetch` skips this).
-- Topics without an entry in the last 8 weeks are imported as done.
-- Git fixes go into a `gitfixes` table. The old login key is not imported.
-
-Running the import again only adds what is new.
-
 ## Passphrases and passwords
 
 Commands the dashboard runs in the background have no terminal, so they can't
