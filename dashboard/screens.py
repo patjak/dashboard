@@ -25,6 +25,7 @@ from dashboard.config import Config
 from dashboard.models import RATINGS, JournalEntry, Topic
 from dashboard.sources import SourceError
 from dashboard.store import Store
+from dashboard.widgets import SPIN_INTERVAL, spinner_frame
 
 DIALOG_CSS = """
 ModalScreen {
@@ -249,6 +250,69 @@ class PeriodScreen(ModalScreen[report.Period | None]):
         self.dismiss(None)
 
 
+async def mail_report(screen: Screen, config: Config, store: Store, period: str, text: str,
+                      before_send=lambda: None, title: str = "Email the report to") -> bool:
+    """Mail a report: pick the address, check the preview, confirm, send, record it. Nothing goes out
+    unasked. ``before_send()`` runs once it's decided to send (the report screen saves the file). True if sent."""
+    app = screen.app
+    cfg = config.mail
+    choices = []
+    if cfg.test_to:
+        choices.append(("t", f"test: {cfg.test_to}"))
+    if cfg.to:
+        choices.append(("l", f"the list: {cfg.to}" + (f" (cc {', '.join(cfg.cc)})" if cfg.cc else "")))
+    choices += [("o", "another address…"), ("d", "dry run: show the email, send nothing"), ("c", "cancel")]
+    key = await app.push_screen_wait(ChoiceScreen(title, choices, "t" if cfg.test_to else "d"))
+    if key in ("c", backport.ABORT):
+        return False
+    try:
+        if key == "o":
+            address = (await app.push_screen_wait(TextScreen("Send it to which address?")) or "").strip()
+            if not address:
+                return False
+            to = mail.target(cfg, "other", address)
+        elif key == "d":
+            to = mail.target(cfg, "test") if cfg.test_to else mail.target(cfg, "list")
+        else:
+            to = mail.target(cfg, "test" if key == "t" else "list")
+        msg = mail.build_message(cfg, text, to, await mail.sender(cfg))
+    except SourceError as exc:
+        screen.notify(str(exc), title="Can't mail the report", severity="error", timeout=20)
+        return False
+    if key == "d":
+        try:
+            settings = await mail.pretend(cfg)
+        except SourceError as exc:
+            settings = f"msmtp --pretend failed: {exc}"
+        await app.push_screen_wait(ViewScreen(
+            "Dry run: nothing is sent",
+            f"DRY RUN: this is what would go to {to.label}; nothing was sent.\n\n"
+            f"{mail.preview(cfg, msg, to)}\n\n=== msmtp --pretend (no connection made)\n{settings}"))
+        return False
+    before = [s for s in store.sent(period) if s["kind"] == to.kind and (to.kind != "other" or s["recipients"] == to.label)]
+    again = f" It was already sent there {before[-1]['sent_at'][:16].replace('T', ' ')} (UTC)." if before else ""
+    if not await app.push_screen_wait(SendScreen(to.label, mail.preview(cfg, msg, to),
+                                                 f"   ·  {again.strip()}" if again else "")):
+        screen.notify("Not sent.")
+        return False
+    if to.kind == "list":  # the list: one more step, typed
+        typed = await app.push_screen_wait(TextScreen(
+            f"This mails the report to {to.label}.{again} Type send to go ahead:"))
+        if (typed or "").strip().lower() != "send":
+            screen.notify("Not sent.")
+            return False
+    before_send()
+    screen.notify(f"Sending to {to.label}…")
+    try:
+        await mail.send(cfg, msg, to)
+    except SourceError as exc:
+        screen.notify(str(exc), title="Not sent", severity="error", timeout=30)
+        return False
+    store.record_sent(period, to.kind, to.label, msg["Subject"], msg["Message-ID"], text)
+    screen.notify(f"Sent to {to.label}.", title="Report mailed")
+    return True
+
+
 class ReportScreen(Screen):
     """Edit the weekly report draft and save it as a .txt file."""
 
@@ -397,64 +461,13 @@ class ReportScreen(Screen):
     @work(exclusive=True, exit_on_error=False)
     async def email_report(self) -> None:
         """Mail the draft as shown: pick the address, check the preview, confirm, send. Nothing goes out unasked."""
-        cfg = self.config.mail
-        text = self.editor.text
-        choices = []
-        if cfg.test_to:
-            choices.append(("t", f"test: {cfg.test_to}"))
-        if cfg.to:
-            choices.append(("l", f"the list: {cfg.to}" + (f" (cc {', '.join(cfg.cc)})" if cfg.cc else "")))
-        choices += [("o", "another address…"), ("d", "dry run: show the email, send nothing"), ("c", "cancel")]
-        key = await self.app.push_screen_wait(ChoiceScreen("Email the report to", choices, "t" if cfg.test_to else "d"))
-        if key in ("c", backport.ABORT):
-            return
-        try:
-            if key == "o":
-                address = (await self.app.push_screen_wait(TextScreen("Send it to which address?")) or "").strip()
-                if not address:
-                    return
-                to = mail.target(cfg, "other", address)
-            elif key == "d":
-                to = mail.target(cfg, "test") if cfg.test_to else mail.target(cfg, "list")
-            else:
-                to = mail.target(cfg, "test" if key == "t" else "list")
-            msg = mail.build_message(cfg, text, to, await mail.sender(cfg))
-        except SourceError as exc:
-            self.notify(str(exc), title="Can't mail the report", severity="error", timeout=20)
-            return
-        if key == "d":
-            try:
-                settings = await mail.pretend(cfg)
-            except SourceError as exc:
-                settings = f"msmtp --pretend failed: {exc}"
-            await self.app.push_screen_wait(ViewScreen(
-                "Dry run: nothing is sent",
-                f"DRY RUN: this is what would go to {to.label}; nothing was sent.\n\n"
-                f"{mail.preview(cfg, msg, to)}\n\n=== msmtp --pretend (no connection made)\n{settings}"))
-            return
-        if self.editor.text != self.saved_text:  # mail what's saved, so the file matches what was sent
-            self.action_save()
-        before = [s for s in self.store.sent(self.period.label) if s["kind"] == to.kind]
-        again = f" It was already sent there {before[-1]['sent_at'][:16].replace('T', ' ')} (UTC)." if before else ""
-        if not await self.app.push_screen_wait(SendScreen(to.label, mail.preview(cfg, msg, to),
-                                                          f"   ·  {again.strip()}" if again else "")):
-            self.notify("Not sent.")
-            return
-        if to.kind == "list":  # the list: one more step, typed
-            typed = await self.app.push_screen_wait(TextScreen(
-                f"This mails the report to {to.label}.{again} Type send to go ahead:"))
-            if (typed or "").strip().lower() != "send":
-                self.notify("Not sent.")
-                return
-        self.notify(f"Sending to {to.label}…")
-        try:
-            await mail.send(cfg, msg, to)
-        except SourceError as exc:
-            self.notify(str(exc), title="Not sent", severity="error", timeout=30)
-            return
-        self.store.record_sent(self.period.label, to.kind, to.label, msg["Subject"], msg["Message-ID"], text)
-        self.query_one("#heading", Label).update(self.heading())
-        self.notify(f"Sent to {to.label}.", title="Report mailed")
+
+        def save_first() -> None:  # mail what's saved, so the file matches what was sent
+            if self.editor.text != self.saved_text:
+                self.action_save()
+
+        if await mail_report(self, self.config, self.store, self.period.label, self.editor.text, save_first):
+            self.query_one("#heading", Label).update(self.heading())
 
     def show_kernel_info(self, text: str) -> None:
         self.query_one("#kernel-info", TextArea).text = text
@@ -608,28 +621,37 @@ class SentReportsScreen(Screen):
         height: 1fr;
     }
     """
-    BINDINGS = [Binding("escape,q", "close", "Close"), Binding("enter", "show", "Show")]
+    BINDINGS = [Binding("escape,q", "close", "Close"), Binding("enter", "show", "Show"),
+                Binding("s", "send_again", "Send again…")]
 
     def __init__(self, config: Config, store: Store):
         super().__init__()
         self.config = config
+        self.store = store
         self.rows = store.all_sent()
 
     def compose(self) -> ComposeResult:
-        yield Label(f"Mailed reports ({len(self.rows)})  ·  Enter shows what was sent", id="heading")
+        yield Label("", id="heading")
         yield DataTable(cursor_type="row", zebra_stripes=True)
         yield Footer()
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
         table.add_columns("Sent", "Period", "To", "Subject")
+        self.fill()
+        table.focus()
+
+    def fill(self) -> None:
+        table = self.query_one(DataTable)
+        table.clear()
+        self.query_one("#heading", Label).update(
+            f"Mailed reports ({len(self.rows)})  ·  Enter shows what was sent  ·  s sends it again")
         for row in self.rows:
             when = datetime.fromisoformat(row["sent_at"]).astimezone().strftime("%a %Y-%m-%d %H:%M")
             to = Text(f"{row['kind']}: ", style="bold" if row["kind"] == "list" else "dim") + Text(row["recipients"])
             table.add_row(when, row["period"], to, row["subject"])
         if not self.rows:
             self.query_one("#heading", Label).update("No reports mailed yet (ctrl+e in the report screen mails one)")
-        table.focus()
 
     def text_of(self, row: dict) -> tuple[str, str]:
         """(title, text): the text as mailed, or for older mails the saved report file."""
@@ -650,6 +672,25 @@ class SentReportsScreen(Screen):
         table = self.query_one(DataTable)
         if self.rows and table.cursor_row is not None:
             self.app.push_screen(ViewScreen(*self.text_of(self.rows[table.cursor_row])))
+
+    def action_send_again(self) -> None:
+        table = self.query_one(DataTable)
+        if self.rows and table.cursor_row is not None:
+            self.send_again(self.rows[table.cursor_row])
+
+    @work(exclusive=True, exit_on_error=False)
+    async def send_again(self, row: dict) -> None:
+        """The same report (as it was mailed) to another address, through the usual preview and confirmation."""
+        _, text = self.text_of(row)
+        if not row.get("body") and not text.startswith("The mailed text wasn't kept"):
+            self.notify("The mailed text wasn't kept for this one: the saved report file is sent.", timeout=8)
+        elif not row.get("body"):
+            self.notify(text.strip(), severity="warning")
+            return
+        if await mail_report(self, self.config, self.store, row["period"], text,
+                             title=f"Send {row['period']} (mailed to {row['recipients']}) again to"):
+            self.rows = self.store.all_sent()
+            self.fill()
 
     def action_close(self) -> None:
         self.dismiss()
@@ -1370,7 +1411,6 @@ class BackportScreen(Screen):
         display: block;
     }
     """
-    SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
     BINDINGS = [Binding("escape", "close", "Close / abort")]
 
     def __init__(self, config: Config, request: dict):
@@ -1381,7 +1421,6 @@ class BackportScreen(Screen):
         self._prompt: asyncio.Future | None = None  # waiting for a line typed under the log
         self.started = self.step_started = time.monotonic()
         self.step_text = "starting…"
-        self.ticks = 0
 
     def compose(self) -> ComposeResult:
         branch = self.request["branch"]
@@ -1409,13 +1448,12 @@ class BackportScreen(Screen):
         bar.set_class(busy, "busy")
         if not busy:
             return
-        self.ticks += 1
         now = time.monotonic()
         clock = lambda s: f"{int(s) // 60}:{int(s) % 60:02d}"  # noqa: E731
         times = f"  {clock(now - self.step_started)}  (total {clock(now - self.started)})"
         width = max(20, self.size.width - len(times) - 6)
         text = self.step_text if len(self.step_text) <= width else self.step_text[:width - 1] + "…"
-        bar.update(Text.assemble((self.SPINNER[self.ticks % len(self.SPINNER)] + " ", "bold cyan"), text,
+        bar.update(Text.assemble((spinner_frame() + " ", "bold cyan"), text,
                                  (times, "dim")))
 
     async def prompt(self, question: str) -> str:
@@ -1443,7 +1481,7 @@ class BackportScreen(Screen):
         self.ui = ScreenUi(self, self.config.kernel.viewer, self.config.kernel.diff_viewer, self.config.kernel.editor,
                            ollama=self.config.ollama)
         self.worker = self.run_backport()
-        self.set_interval(0.2, self.show_activity)
+        self.set_interval(SPIN_INTERVAL, self.show_activity)
 
     @work(exclusive=True, exit_on_error=False)
     async def run_backport(self) -> None:

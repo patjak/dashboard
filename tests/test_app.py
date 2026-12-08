@@ -1,4 +1,5 @@
 import asyncio
+import re
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,13 @@ async def failing_obs_activity(cfg, start, end):
 
 async def fake_bugzilla_activity(cfg, start, end):
     return [Activity("bugzilla:1", "Bug 1", "[ECO] Needs info", start.isoformat(), "Commented")]
+
+def spinning(label) -> bool:
+    """A spinner frame in a tab label, e.g. "CVEs (3, ⠹)"."""
+    from dashboard.widgets import SPINNER
+
+    return any(frame in str(label) for frame in SPINNER)
+
 
 
 @pytest.fixture
@@ -193,8 +201,8 @@ def test_cve_check_shows_progress(dashboard, tmp_path, monkeypatch):
             await pilot.pause()
             bar = app.query_one("#jobs")
             assert bar.has_class("busy")
-            assert "⟳ CVE check: git fetch origin…" in str(app.query_one("#job-text").render())
-            assert "⟳" in str(app.query_one(TabbedContent).get_tab("cves").label)
+            assert re.search(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] CVE check: git fetch origin…", str(app.query_one("#job-text").render()))
+            assert spinning(app.query_one(TabbedContent).get_tab("cves").label)
             await pilot.press("c")  # already running: not started twice
             assert calls == [False] and any("already running" in m for m in shown)
             gates[0].set()
@@ -206,7 +214,7 @@ def test_cve_check_shows_progress(dashboard, tmp_path, monkeypatch):
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert not bar.has_class("busy")
-            assert "⟳" not in str(app.query_one(TabbedContent).get_tab("cves").label)
+            assert not spinning(app.query_one(TabbedContent).get_tab("cves").label)
 
     asyncio.run(run())
 

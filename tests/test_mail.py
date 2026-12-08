@@ -213,3 +213,51 @@ def test_the_mailed_reports_are_listed(tmp_path):
     newest, older, title = asyncio.run(run())
     assert newest == "W48 as mailed\n"
     assert older == "the saved W47 report\n" and "may differ" in title
+
+
+def test_a_mailed_report_can_be_sent_again(msmtp, tmp_path):
+    """s in the mailed reports: the text as mailed, to another address, after the usual preview."""
+    from textual.app import App
+
+    from dashboard import screens
+    from dashboard.config import load_config
+    from dashboard.store import Store
+
+    cfg = load_config(tmp_path / "config.toml")
+    cfg.report.dir = str(tmp_path / "reports")
+    cfg.mail = MailConfig(account="suse", sender="me@suse.de", to="list@example.com", test_to="me@gmail.com")
+    store = Store(":memory:")
+    store.record_sent("2026-W48", "test", "me@gmail.com", "work report - me - week 48", "<1@x>", REPORT)
+    app = App()
+
+    async def wait_for(pilot, cls):
+        for _ in range(100):
+            if isinstance(app.screen, cls):
+                return
+            await pilot.pause(0.02)
+        raise AssertionError(f"no {cls.__name__}")
+
+    async def run():
+        async with app.run_test(size=(140, 40)) as pilot:
+            sent = screens.SentReportsScreen(cfg, store)
+            app.push_screen(sent)
+            await pilot.pause()
+            await pilot.press("s")
+            await wait_for(pilot, screens.ChoiceScreen)
+            assert app.screen.question == "Send 2026-W48 (mailed to me@gmail.com) again to"
+            await pilot.press("o")
+            await wait_for(pilot, screens.TextScreen)
+            await pilot.press(*"me@suse.de", "enter")
+            await wait_for(pilot, screens.SendScreen)
+            assert not (msmtp / "message").exists()  # nothing goes out before s
+            await pilot.press("s")
+            await wait_for(pilot, screens.SentReportsScreen)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            return sent.query_one(screens.DataTable).row_count
+
+    assert asyncio.run(run()) == 2  # the list shows the new one
+    assert (msmtp / "args").read_text().split()[-1] == "me@suse.de"
+    assert REPORT.encode() in (msmtp / "message").read_bytes().replace(b"\r\n", b"\n")
+    newest = store.all_sent()[0]
+    assert (newest["kind"], newest["recipients"], newest["body"]) == ("other", "me@suse.de", REPORT)

@@ -12,6 +12,13 @@ from dashboard.store import Store
 
 ME = "me@suse.de"
 
+def spinning(label) -> bool:
+    """A spinner frame in a tab label, e.g. "CVEs (3, ⠹)"."""
+    from dashboard.widgets import SPINNER
+
+    return any(frame in str(label) for frame in SPINNER)
+
+
 
 def git(cwd, *args):
     env = {"GIT_AUTHOR_NAME": "me", "GIT_AUTHOR_EMAIL": ME, "GIT_COMMITTER_NAME": "me", "GIT_COMMITTER_EMAIL": ME,
@@ -252,11 +259,11 @@ def test_a_running_check_shows_on_the_tab(monkeypatch, tmp_path):
             await pilot.press("c")
             await pilot.pause()
             assert status.display and status.region.height == 1 and "SL-16.1 (1 of 2)" in str(status.render())
-            assert "⟳" in str(tab.label)
+            assert spinning(tab.label)
             go.set()
             await app.workers.wait_for_complete()
             await pilot.pause()
-            assert not status.display and "⟳" not in str(tab.label)
+            assert not status.display and not spinning(tab.label)
 
     asyncio.run(run())
 

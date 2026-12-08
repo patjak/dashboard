@@ -10,6 +10,15 @@ from textual.containers import Horizontal
 from textual.widgets import Label, ProgressBar
 
 
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPIN_INTERVAL = 0.1  # seconds per frame
+
+
+def spinner_frame() -> str:
+    """The frame to show now; from the clock, so every spinner on the screen turns together."""
+    return SPINNER[int(time.monotonic() / SPIN_INTERVAL) % len(SPINNER)]
+
+
 @dataclass
 class Job:
     title: str
@@ -20,7 +29,7 @@ class Job:
 
 
 class JobBar(Horizontal):
-    """A one-line strip showing what runs in the background: "⟳ CVE check: … ▕███░░▏ 40%  0:23".
+    """A one-line strip showing what runs in the background: "⠹ CVE check: … ▕███░░▏ 40%  0:23".
 
     Hidden while nothing runs. With several jobs it shows the oldest and "+N more".
     """
@@ -59,7 +68,7 @@ class JobBar(Horizontal):
         yield Label(id="job-time")
 
     def on_mount(self) -> None:
-        self.set_interval(1, self.show)
+        self.set_interval(SPIN_INTERVAL, self.show)
 
     def start(self, name: str, title: str, text: str = "", total: int | None = None) -> None:
         self.jobs[name] = Job(title, text, 0, total)
@@ -92,7 +101,7 @@ class JobBar(Horizontal):
         self.add_class("busy")
         job = next(iter(self.jobs.values()))
         more = f"  (+{len(self.jobs) - 1} more)" if len(self.jobs) > 1 else ""
-        self.query_one("#job-text", Label).update(f"⟳ {job.title}: {job.text}{more}")
+        self.query_one("#job-text", Label).update(f"{spinner_frame()} {job.title}: {job.text}{more}")
         bar = self.query_one("#job-bar", ProgressBar)
         if job.total:
             bar.update(total=job.total, progress=job.done)

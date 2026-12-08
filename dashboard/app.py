@@ -15,6 +15,7 @@ from textual import events, work
 from textual.worker import Worker, WorkerState
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.css.query import NoMatches
 from textual.containers import VerticalScroll
 from textual.content import Content
 from textual.widgets import DataTable, Footer, Header, Input, Static, TabbedContent, TabPane
@@ -30,7 +31,7 @@ from dashboard.sources import SourceError, bugzilla, github, gitfixes, jira, ker
 from dashboard.store import Store
 from dashboard.review import Subject
 from dashboard.viewer import ViewerScreen
-from dashboard.widgets import JobBar
+from dashboard.widgets import SPIN_INTERVAL, JobBar, spinner_frame
 
 SOURCES = {
     "bugzilla": ("Bugzilla", bugzilla.fetch),
@@ -101,6 +102,16 @@ class CommitTable(DataTable):
         # Not RowSelected: that also comes from a single click on the current row.
         if event.chain == 2 and event.style.meta.get("row", -1) >= 0:
             self.app.action_view_commit()
+
+
+def relabel(tab, text: str) -> None:
+    """Set a tab's label. Only the spinner frame changed (same width): just redraw it, since a real
+    relabel makes the tab row animate its underline, which ten times a second never settles."""
+    if len(text) == len(tab.label.plain) and text != tab.label.plain:
+        tab._label = Content.from_text(text)
+        Static.update(tab, tab._label)
+    elif text != tab.label.plain:
+        tab.label = text
 
 
 class Dashboard(App):
@@ -190,6 +201,9 @@ class Dashboard(App):
         self.gitfixes_checked: datetime | None = None
         self.cve_problems: list[str] = []  # from the last check, shown on the CVEs tab until the next one
         self.refreshing: set[str] = set()  # sources whose refresh hasn't finished
+        self.tab_labels: dict[str, str] = {}  # tab labels as populated; spin() adds the spinner while busy
+        self.spinning: set[str] = set()
+        self.gitfix_check_text = ""
         self.obs_password_asked = False
         self.known: set[str] = set()  # sources with real data (fetched or cached), even if empty
 
@@ -274,6 +288,7 @@ class Dashboard(App):
         self.update_gitfix_states()
         self.action_refresh()
         self.set_interval(AUTO_REFRESH_SECONDS, self.action_refresh)
+        self.set_interval(SPIN_INTERVAL, self.spin)
         for problem in self.config.problems:
             self.notify(problem, title="Config problem", severity="error", timeout=30)
         self.startup_check()
@@ -482,7 +497,7 @@ class Dashboard(App):
         cves = {row["cve"]: {"bug": row["bug"], "title": row["title"]} for row in self.store.cves()}
         mine = sum(row["mine"] for row in self.store.cves())
         self.jobs.start("cves", "CVE check", f"{mine} mine, {len(cves) - mine} watched")
-        self.populate_cves(self.store.annotations())  # the tab shows ⟳
+        self.populate_cves(self.store.annotations())  # the tab shows the spinner
 
         def progress(text: str, done: int, total: int) -> None:
             self.state["cves"] = text
@@ -623,7 +638,7 @@ class Dashboard(App):
         waiting = "waiting for the CVE check…" if self.kernel_lock.locked() else "starting…"
         self.jobs.start("gitfixes", "Git-fixes", waiting)
         self.show_gitfix_check(waiting)
-        self.populate_gitfixes(self.store.annotations())  # the tab title shows ⟳
+        self.populate_gitfixes(self.store.annotations())  # the tab title shows the spinner
         self.update_detail()
 
         def progress(text: str, done: int, total: int) -> None:
@@ -645,8 +660,42 @@ class Dashboard(App):
     def show_gitfix_check(self, text: str) -> None:
         """The line above the list while a check runs; "" hides it."""
         status = self.query_one("#gitfix-status", Static)
-        status.update(f"⟳ Checking for git-fixes: {text}")
+        self.gitfix_check_text = text
+        status.update(f"{spinner_frame()} Checking for git-fixes: {text}")
         status.display = bool(text)
+
+    # Spinners: the tabs of sources being refreshed or checked, and the git-fixes line
+
+    def set_tab_label(self, name: str, label: str) -> None:
+        """A tab's label; while its job runs, ``spin`` adds a spinner to it."""
+        self.tab_labels[name] = label
+        self.query_one(TabbedContent).get_tab(name).label = self.tab_label(name)
+
+    def busy_tabs(self) -> set[str]:
+        busy = set(self.refreshing)
+        busy |= {name for name in ("cves", "gitfixes") if self.jobs.running(name)}
+        return busy
+
+    def tab_label(self, name: str, busy: set[str] | None = None) -> str:
+        label = self.tab_labels.get(name, "")
+        if name not in (self.busy_tabs() if busy is None else busy) or label.endswith("(off)"):
+            return label
+        frame = spinner_frame()
+        return f"{label[:-1]}, {frame})" if label.endswith(")") else f"{label} {frame}"
+
+    def spin(self) -> None:
+        try:
+            busy = self.busy_tabs()
+            tabs = self.query_one(TabbedContent)
+            for name in busy | self.spinning:  # the ones that just stopped get their plain label back
+                if name in self.tab_labels:
+                    relabel(tabs.get_tab(name), self.tab_label(name, busy))
+            if self.gitfix_check_text:
+                self.query_one("#gitfix-status", Static).update(
+                    f"{spinner_frame()} Checking for git-fixes: {self.gitfix_check_text}")
+        except NoMatches:  # starting up or closing: no tabs to turn
+            return
+        self.spinning = busy
 
     @work(group="gitfix-states", exclusive=True, exit_on_error=False)
     async def update_gitfix_states(self) -> None:
@@ -682,9 +731,8 @@ class Dashboard(App):
         self.fill(self.table("gitfixes"), rows, [i.key for i in shown])
         needed = sum(i.status == "needed" and not i.extra["hidden"] for i in items)
         chosen = f", {len(self.gitfix_selected)} selected" if self.gitfix_selected else ""
-        busy = ", ⟳" if self.jobs.running("gitfixes") else ""
-        label = "off" if gitfixes.unavailable(cfg) else f"{needed}{chosen}{busy}"
-        self.query_one(TabbedContent).get_tab("gitfixes").label = f"Git-fixes ({label})"
+        label = "off" if gitfixes.unavailable(cfg) else f"{needed}{chosen}"
+        self.set_tab_label("gitfixes", f"Git-fixes ({label})")
 
     def show_categories(self, items: list[Item], found: list[Item]) -> None:
         """The line above the list: every category with its number of fixes matching the filter, biggest first."""
@@ -822,13 +870,12 @@ class Dashboard(App):
         for name in SOURCES:
             rows = [self.item_row(i, annotations) for i in self.items[name].values()]
             self.fill(self.table(name), rows, list(self.items[name]))
-            tab = self.query_one(TabbedContent).get_tab(name)
             label = SOURCES[name][0]
             attention = sum(i.attention for i in self.items[name].values())
             if not self.source_config(name).enabled:
-                tab.label = f"{label} (off)"
+                self.set_tab_label(name, f"{label} (off)")
             else:
-                tab.label = f"{label} ({len(rows)}{f', {attention}!' if attention else ''})"
+                self.set_tab_label(name, f"{label} ({len(rows)}{f', {attention}!' if attention else ''})")
 
         self.populate_cves(annotations)
         self.populate_gitfixes(annotations)
@@ -882,15 +929,13 @@ class Dashboard(App):
                          item.extra["bug"], item.priority,
                          Text(deadline["text"], style=kernel.DEADLINE_STYLES[deadline["state"]]), branches, title))
         self.fill(self.table("cves"), rows, list(self.cve_items))
-        tab = self.query_one(TabbedContent).get_tab("cves")
         attention = sum(i.attention for i in items)
         if not self.config.kernel.enabled:
-            tab.label = "CVEs (off)"
+            self.set_tab_label("cves", "CVEs (off)")
         else:
-            busy = ", ⟳" if self.jobs.running("cves") else ""
             mine = sum(not i.extra["owner"] for i in items)
             watched = f" +{len(items) - mine} watched" if len(items) > mine else ""
-            tab.label = f"CVEs ({mine}{watched}{f', {attention}!' if attention else ''}{busy})"
+            self.set_tab_label("cves", f"CVEs ({mine}{watched}{f', {attention}!' if attention else ''})")
 
     def populate_journal(self) -> None:
         """Recent journal entries: enough to review a multi-week report."""
