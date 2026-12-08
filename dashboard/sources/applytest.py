@@ -44,10 +44,11 @@ async def dry_run(cfg: KernelConfig, vanilla: Path, tree: Path, fuzz: int = 0) -
 
 
 async def try_commits(cfg: KernelConfig, base: str, shas: list[str], scratch: str = "applytest",
-                      progress=lambda done: None) -> dict[str, str]:
+                      progress=lambda done: None, tested=lambda sha, result: None) -> dict[str, str]:
     """{sha: "clean" | "fuzz" | "conflicts" | "breaks" | ""} for upstream ``shas`` on kernel-source commit ``base``.
 
-    fuzz: doesn't apply as it is, but does with fuzz (only its context needs refreshing)."""
+    fuzz: doesn't apply as it is, but does with fuzz (only its context needs refreshing).
+    ``progress(n)`` is called before the n-th commit is tried, ``tested(sha, result)`` after."""
     linux = str(cfg.linux_path)
     top = scratch_root(cfg) / scratch
     tree, out_dir = top / "kernel-source", top / "tree"
@@ -125,6 +126,7 @@ async def try_commits(cfg: KernelConfig, base: str, shas: list[str], scratch: st
                 results[sha] = "fuzz" if code == 0 else "conflicts" if name in failed or not failed else "breaks"
             else:
                 results[sha] = "breaks" if failed else ""
+            tested(sha, results[sha])
     finally:
         await clean_up()
     return results

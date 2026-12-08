@@ -131,21 +131,34 @@ async def branch_fixes(cfg: KernelConfig, branch: str, email: str) -> list[Item]
 
 # Do they apply?
 
-async def check_applies(cfg: KernelConfig, fixes: list[Item], progress=lambda done: None) -> None:
-    """Set extra["applies"] of one branch's fixes (see applytest)."""
-    results = await applytest.try_commits(cfg, fixes[0].extra["base"], [f.extra["sha"] for f in fixes], "gitfixes",
-                                          progress)
+async def check_applies(cfg: KernelConfig, fixes: list[Item], progress=lambda done: None,
+                        tested=lambda fix: None) -> None:
+    """Set extra["applies"] of one branch's fixes (see applytest); ``tested(fix)`` after each one."""
+    by_sha = {f.extra["sha"]: f for f in fixes}
+
+    def one(sha: str, result: str) -> None:
+        by_sha[sha].extra["applies"] = result
+        tested(by_sha[sha])
+
+    results = await applytest.try_commits(cfg, fixes[0].extra["base"], list(by_sha), "gitfixes", progress, one)
     for fix in fixes:
         fix.extra["applies"] = results[fix.extra["sha"]]
 
 
-async def check(cfg: KernelConfig, store, progress=None) -> list[str]:
-    """Refresh every branch's list in the store; a branch that fails keeps its old one. Returns errors."""
+async def check(cfg: KernelConfig, store, progress=None, changed=None) -> list[str]:
+    """Refresh every branch's list in the store; a branch that fails keeps its old one. Returns errors.
+
+    ``changed(busy)`` is called whenever the store changed or the commits being tried (the set ``busy``
+    of shas) did, so a list can show each fix as soon as it's done."""
     total = 1 + len(cfg.gitfix_branches)
 
     def say(text: str, done: int) -> None:
         if progress:
             progress(text, done, total)
+
+    def show(busy=()) -> None:
+        if changed:
+            changed(set(busy))
 
     errors = []
     say("fetching kernel-source and upstream…", 0)
@@ -173,12 +186,23 @@ async def check(cfg: KernelConfig, store, progress=None) -> list[str]:
         for fix in fixes:
             fix.extra["applies"] = before.get(fix.extra["sha"], "")
         todo = [fix for fix in fixes if not fix.extra["applies"]]
+        store.save_cache(cache_name(branch), fixes)  # the list at once; whether they apply as it's known
+        show()
         if todo and try_them:
+            def trying(n: int) -> None:
+                say(f"{name}: does it apply? {n + 1} of {len(todo)}…", i)
+                show({todo[n].extra["sha"]})
+
+            def tested(fix: Item) -> None:
+                store.save_cache(cache_name(branch), fixes)
+                show()
+
             try:
-                await check_applies(cfg, todo, lambda n: say(f"{name}: does it apply? {n + 1} of {len(todo)}…", i))
+                await check_applies(cfg, todo, trying, tested)
             except (SourceError, OSError) as exc:
                 errors.append(f"{branch}: couldn't check which fixes apply: {exc}")
-        store.save_cache(cache_name(branch), fixes)
+            store.save_cache(cache_name(branch), fixes)
+            show()
     return errors
 
 

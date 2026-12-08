@@ -179,7 +179,7 @@ def test_cve_check_shows_progress(dashboard, tmp_path, monkeypatch):
     gates = [asyncio.Event(), asyncio.Event()]
     calls = []
 
-    async def slow_update(cfg, store, cves, force=False, progress=None):
+    async def slow_update(cfg, store, cves, force=False, progress=None, **kw):
         calls.append(force)
         progress("git fetch origin…", 0, 3)
         await gates[0].wait()
@@ -376,7 +376,7 @@ def test_mark_as_handled(monkeypatch, tmp_path):
     states = {"SL-16.0": "merged", "SL-16.1": "needed"}
     handed = []
 
-    async def update(cfg, store_, cves, force=False, progress=None):
+    async def update(cfg, store_, cves, force=False, progress=None, **kw):
         assert force and list(cves) == ["CVE-2026-1"]  # checked again first
         store_.set_cve_branches("CVE-2026-1", [{"branch": b, "state": s} for b, s in states.items()])
         return []

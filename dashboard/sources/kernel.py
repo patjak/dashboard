@@ -311,13 +311,14 @@ def stale(checked_at: str, hours: float) -> bool:
 
 
 async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = False,
-                 progress=None, branches_only: bool = False) -> list[str]:
+                 progress=None, branches_only: bool = False, changed=None) -> list[str]:
     """Refresh tracking for ``cves`` ({cve: {"bug": ..., "title": ...}}). Returns errors.
 
-    ``progress(text, done, total)`` is called before each step: the fetch, each
-    check-kernel-fix run, and checking the branches. ``branches_only``: just the
-    branch states from the refs as they are (e.g. after a backport): no fetch,
-    no check-kernel-fix, no apply test.
+    ``progress(text, done, total)`` is called before each step: the fetch, checking the
+    branches, each check-kernel-fix run, and the apply test. ``changed(busy)`` is called whenever a CVE's
+    rows were stored or the CVEs being worked on (the set ``busy``) changed, so a list can
+    show each one as soon as it's done. ``branches_only``: just the branch states from the
+    refs as they are (e.g. after a backport): no fetch, no check-kernel-fix, no apply test.
     """
     def due(cve: str) -> bool:
         row = store.cve(cve) or {}
@@ -326,12 +327,16 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
 
     todo = [c for c in cves if due(c)] if cfg.check_script and not branches_only else []
     fetch = cfg.fetch and not branches_only
-    total = int(fetch) + len(todo) + 1
+    total = int(fetch) + 1 + len(todo) + int(not branches_only)  # the last step: the apply test
     step = 0
 
     def say(text: str) -> None:
         if progress:
             progress(text, step, total)
+
+    def report_changed(busy=()) -> None:
+        if changed:
+            changed(set(busy))
 
     errors: list[str] = []
     if fetch:
@@ -346,45 +351,36 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
     for cve, info in cves.items():
         store.save_cve(cve, bug=info.get("bug", ""), title=info.get("title", ""))
 
+    # The last check-kernel-fix results; replaced as it runs again.
     checks: dict[str, CheckResult] = {}
     if cfg.check_script:
-        for i, cve in enumerate(todo, 1):
-            say(f"check-kernel-fix {cve} ({i} of {len(todo)})…")
-            output, problem = await check_kernel_fix(cfg, cve)
-            step += 1
-            if problem:
-                errors.append(problem)
-                continue  # the stored result from the last good run stays
-            result = parse_check(output)
-            if unread := unreadable_check(cve, result):
-                errors.append(unread)
-            store.save_cve(cve, cvss=result.cvss, summary=result.summary, output=output, checked_at=now())
-            checks[cve] = result
-        for cve in cves:
-            if cve not in checks:
-                checks[cve] = parse_check((store.cve(cve) or {}).get("output", ""))
+        checks = {cve: parse_check((store.cve(cve) or {}).get("output", "")) for cve in cves}
 
     say("checking branches…")
+    step += 1
     for_next = await for_next_branches(cfg)
     local = await local_branches(cfg)
     found = await refs_with_cves(cfg, [*for_next.values(), *local.values()], set(cves))
     in_for_next = {ref: found.get(ref, set()) for ref in for_next.values()}
+    in_origin: dict[str, set[str]] = {}  # origin/<branch> -> the CVEs in it, read as needed
 
-    candidates: dict[str, set[str]] = {cve: set() for cve in cves}
-    for branch, ref in [*for_next.items(), *local.items()]:
-        for cve in found.get(ref, ()):
-            candidates[cve].add(branch)
-    for cve in cves:
+    def candidates(cve: str) -> set[str]:
         check = checks.get(cve, CheckResult())
-        candidates[cve] |= set(check.needed) | check.pending
-        candidates[cve] |= {row["branch"] for row in store.cve_branches(cve)}
+        branches = {b for b, ref in [*for_next.items(), *local.items()] if cve in found.get(ref, ())}
+        return branches | set(check.needed) | check.pending | {row["branch"] for row in store.cve_branches(cve)}
+
+    async def read_origin(branches: set[str]) -> None:
+        refs = [f"origin/{b}" for b in sorted(branches) if f"origin/{b}" not in in_origin]
+        if refs:
+            hits = await refs_with_cves(cfg, sorted(await existing_refs(cfg, refs)), set(cves))
+            in_origin.update({ref: hits.get(ref, set()) for ref in refs})
 
     all_rows: dict[str, list[dict]] = {}
-    origin_refs = sorted({f"origin/{b}" for bs in candidates.values() for b in bs})
-    existing = await existing_refs(cfg, origin_refs)
-    in_origin = await refs_with_cves(cfg, sorted(existing), set(cves))
 
-    for cve, branches in candidates.items():
+    async def settle(cve: str) -> None:
+        """The CVE's rows from the refs and its check, stored at once."""
+        branches = candidates(cve)
+        await read_origin(branches)
         previous = {row["branch"]: row for row in store.cve_branches(cve)}
         check = checks.get(cve, CheckResult())
         rows = []
@@ -418,23 +414,51 @@ async def update(cfg: KernelConfig, store, cves: dict[str, dict], force: bool = 
             row.pop("_commit", None)
             rows.append(row)
         all_rows[cve] = rows
+        store.set_cve_branches(cve, rows)
+
+    # Every CVE from the refs as they are now (one read of origin for all), then each one
+    # check-kernel-fix looks at again.
+    await read_origin(set().union(*(candidates(cve) for cve in cves)) if cves else set())
+    for cve in cves:
+        await settle(cve)
+    report_changed()
+    for i, cve in enumerate(todo, 1):
+        say(f"check-kernel-fix {cve} ({i} of {len(todo)})…")
+        report_changed({cve})
+        output, problem = await check_kernel_fix(cfg, cve)
+        step += 1
+        if problem:
+            errors.append(problem)
+            continue  # the stored result from the last good run stays
+        result = parse_check(output)
+        if unread := unreadable_check(cve, result):
+            errors.append(unread)
+        store.save_cve(cve, cvss=result.cvss, summary=result.summary, output=output, checked_at=now())
+        checks[cve] = result
+        await settle(cve)
+    report_changed()
+
+    def tested(done: set[str]) -> None:  # settle() stored the rest
+        for cve in done:
+            store.set_cve_branches(cve, all_rows[cve])
+        report_changed()
+
     try:
         if not branches_only:
-            errors += await test_applies(cfg, all_rows, checks, say)
+            errors += await test_applies(cfg, all_rows, checks, say, report_changed, tested)
     except (SourceError, OSError) as exc:
         errors.append(f"couldn't check whether the CVEs' commits apply: {exc}")
-    for cve, rows in all_rows.items():
-        store.set_cve_branches(cve, rows)
     return errors
 
 
 async def test_applies(cfg: KernelConfig, all_rows: dict[str, list[dict]], checks: dict[str, CheckResult],
-                       say=lambda text: None) -> list[str]:
+                       say=lambda text: None, working=lambda cves: None, tested=lambda cves: None) -> list[str]:
     """Try each CVE's upstream commit on the branches that still need it; the results go into the rows.
 
     Like the git-fixes check (dashboard.sources.applytest): only with rapidquilt, an upstream clone and a
     kernel-source checkout without uncommitted changes. A result is kept while the commit is the same and
-    the branch hasn't moved, and after it moved for refresh_hours. Returns errors.
+    the branch hasn't moved, and after it moved for refresh_hours. ``working(cves)`` is called before a
+    branch is tried, ``tested(cves)`` after, with the CVEs whose rows it changes. Returns errors.
     """
     from dashboard.sources import applytest  # it imports this module
 
@@ -442,9 +466,11 @@ async def test_applies(cfg: KernelConfig, all_rows: dict[str, list[dict]], check
     if not applytest.available() or not linux.name or not (linux / ".git").exists():
         return []
     wanted: dict[str, dict[str, list[dict]]] = {}  # branch -> {commit as check-kernel-fix wrote it: rows}
+    owner: dict[int, str] = {}  # id(row) -> its CVE
     for cve, rows in all_rows.items():
         commits = checks.get(cve, CheckResult()).commits
         for row in rows:
+            owner[id(row)] = cve
             if row["state"] in ("needed", "maybe") and commits.get(row["branch"]):
                 wanted.setdefault(row["branch"], {}).setdefault(commits[row["branch"]], []).append(row)
     if not wanted or not await applytest.clean_checkout(cfg):
@@ -472,6 +498,8 @@ async def test_applies(cfg: KernelConfig, all_rows: dict[str, list[dict]], check
     errors = []
     for i, (branch, (base, by_sha)) in enumerate(todo.items(), 1):
         say(f"does it apply? {branch} ({i} of {len(todo)})…")
+        affected = {owner[id(row)] for rows in by_sha.values() for row in rows}
+        working(affected)
         try:
             results = await applytest.try_commits(cfg, base, list(by_sha), "cves")
         except SourceError as exc:
@@ -480,6 +508,7 @@ async def test_applies(cfg: KernelConfig, all_rows: dict[str, list[dict]], check
         for sha, rows in by_sha.items():
             for row in rows:  # also a failure: not retried until the branch moves
                 row.update(applies=results.get(sha, ""), applies_commit=sha, applies_base=base, applies_at=now())
+        tested(affected)
     return errors
 
 

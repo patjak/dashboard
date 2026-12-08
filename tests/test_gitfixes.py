@@ -244,7 +244,7 @@ def test_a_running_check_shows_on_the_tab(monkeypatch, tmp_path):
     async def run():
         go = asyncio.Event()
 
-        async def check(cfg, store, progress):
+        async def check(cfg, store, progress, changed=None):
             progress("SL-16.1 (1 of 2)…", 1, 3)
             await go.wait()
             return []
@@ -264,6 +264,56 @@ def test_a_running_check_shows_on_the_tab(monkeypatch, tmp_path):
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert not status.display and not spinning(tab.label)
+
+    asyncio.run(run())
+
+
+def test_each_fix_shows_while_its_tried_and_when_done(monkeypatch, tmp_path):
+    """A running check: the fix being tried has a spinner; a branch's list shows before the end of the check."""
+    from dashboard.app import Dashboard
+    from dashboard.widgets import SPINNER
+
+    monkeypatch.setattr(gitfixes, "unavailable", lambda cfg: "")
+    cfg = load_config(tmp_path / "config.toml")
+    cfg.kernel.gitfix_branches = ["SL-16.1"]
+    store = Store(":memory:")
+    app = Dashboard(cfg, store)
+    monkeypatch.setattr(app, "action_refresh", lambda: None)
+    monkeypatch.setattr(app, "update_gitfix_states", lambda: None)
+    gates = [asyncio.Event(), asyncio.Event()]
+
+    async def check(cfg, store, progress, changed=None):
+        one, two = fix(1, "drm/one"), fix(2, "drm/two")
+        store.save_cache(gitfixes.cache_name("SL-16.1"), [one, two])
+        changed({one.extra["sha"]})
+        await gates[0].wait()
+        one.extra["applies"] = "clean"
+        store.save_cache(gitfixes.cache_name("SL-16.1"), [one, two])
+        changed({two.extra["sha"]})
+        await gates[1].wait()
+        return []
+
+    monkeypatch.setattr(gitfixes, "check", check)
+
+    async def run():
+        async with app.run_test(size=(180, 45)) as pilot:
+            table = app.table("gitfixes")
+
+            def rows():
+                return {str(table.get_row_at(i)[1]): (str(table.get_row_at(i)[0])[0] in SPINNER,
+                                                      str(table.get_row_at(i)[4]))
+                        for i in range(table.row_count)}
+
+            await pilot.press("8", "c")
+            await pilot.pause(0.05)
+            assert rows() == {"111111111111": (True, "?"), "222222222222": (False, "?")}
+            gates[0].set()
+            await pilot.pause(0.05)
+            assert rows() == {"111111111111": (False, "clean"), "222222222222": (True, "?")}
+            gates[1].set()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not any(busy for busy, _ in rows().values())
 
     asyncio.run(run())
 

@@ -120,13 +120,22 @@ def test_update_end_to_end(tmp_path):
         "CVE-2026-2222": {"bug": "2", "title": "VUL-0: CVE-2026-2222: kernel: b"},
         "CVE-2026-3333": {"bug": "3", "title": "VUL-0: CVE-2026-3333: kernel: c"},
     }
-    steps = []
-    errors = asyncio.run(kernel.update(cfg, store, cves, progress=lambda *step: steps.append(step)))
+    steps, seen = [], []
+
+    def changed(busy):  # what's being worked on, and the CVEs with rows stored by then
+        seen.append((busy, {r["cve"] for r in store.cve_branches()}))
+
+    errors = asyncio.run(kernel.update(cfg, store, cves, progress=lambda *step: steps.append(step), changed=changed))
     assert errors == []
-    # fetch, three check-kernel-fix runs, the branches: five steps
-    assert [s[1:] for s in steps] == [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5)]
-    assert steps[0][0] == "git fetch origin…" and steps[1][0] == "check-kernel-fix CVE-2026-1111 (1 of 3)…"
-    assert steps[-1][0] == "checking branches…"
+    # Each CVE's rows are stored as soon as its check-kernel-fix has run, not all at the end.
+    assert [b for b, _ in seen if b] == [{"CVE-2026-1111"}, {"CVE-2026-2222"}, {"CVE-2026-3333"}]
+    checking_c = next(i for i, (busy, _) in enumerate(seen) if busy == {"CVE-2026-3333"})
+    assert "CVE-2026-3333" not in seen[checking_c][1]  # no rows before its check…
+    assert "CVE-2026-3333" in seen[checking_c + 1][1]  # …stored right after it
+    # fetch, the branches, three check-kernel-fix runs, then the apply test (not run here): six steps
+    assert [s[1:] for s in steps] == [(0, 6), (1, 6), (2, 6), (3, 6), (4, 6)]
+    assert steps[0][0] == "git fetch origin…" and steps[1][0] == "checking branches…"
+    assert steps[2][0] == "check-kernel-fix CVE-2026-1111 (1 of 3)…"
 
     rows = {(r["cve"], r["branch"]): r for r in store.cve_branches()}
     assert {k: r["state"] for k, r in rows.items()} == {

@@ -204,6 +204,8 @@ class Dashboard(App):
         self.tab_labels: dict[str, str] = {}  # tab labels as populated; spin() adds the spinner while busy
         self.spinning: set[str] = set()
         self.gitfix_check_text = ""
+        self.busy_rows: dict[str, set[str]] = {"cves": set(), "gitfixes": set()}  # row keys being checked
+        self.busy_marks: dict[str, Text] = {}  # their first cell, after the spinner
         self.obs_password_asked = False
         self.known: set[str] = set()  # sources with real data (fetched or cached), even if empty
 
@@ -504,13 +506,17 @@ class Dashboard(App):
             self.jobs.update("cves", text, done, total)
             self.update_subtitle()
 
+        def changed(busy: set[str]) -> None:  # each row as soon as it's done
+            self.show_busy_rows("cves", {f"cves:{cve}" for cve in busy})
+
         try:
             async with self.kernel_lock:
-                errors = await kernel.update(self.config.kernel, self.store, cves, force, progress)
+                errors = await kernel.update(self.config.kernel, self.store, cves, force, progress, changed=changed)
         except Exception as exc:  # git missing, repo gone, ...
             errors = [f"{type(exc).__name__}: {exc}"]
         finally:
             self.jobs.finish("cves")
+            self.show_busy_rows("cves", set())
         self.cve_problems = errors
         done = short_time(datetime.now().astimezone().isoformat())
         self.state["cves"] = f"{done}, {len(errors)} problem{'s' if len(errors) > 1 else ''}" if errors else done
@@ -645,13 +651,17 @@ class Dashboard(App):
             self.jobs.update("gitfixes", text, done, total)
             self.show_gitfix_check(text)
 
+        def changed(busy: set[str]) -> None:  # each row as soon as it's done
+            self.show_busy_rows("gitfixes", {f"gitfixes:{sha[:12]}" for sha in busy})
+
         try:
             async with self.kernel_lock:
-                self.gitfix_problems = await gitfixes.check(self.config.kernel, self.store, progress)
+                self.gitfix_problems = await gitfixes.check(self.config.kernel, self.store, progress, changed=changed)
         except Exception as exc:  # git missing, repo gone, ...
             self.gitfix_problems = [f"{type(exc).__name__}: {exc}"]
         finally:
             self.jobs.finish("gitfixes")
+            self.show_busy_rows("gitfixes", set())
             self.show_gitfix_check("")
         for problem in self.gitfix_problems[:3]:
             self.notify(problem, title="Git-fixes", severity="error", timeout=30, markup=False)
@@ -693,9 +703,34 @@ class Dashboard(App):
             if self.gitfix_check_text:
                 self.query_one("#gitfix-status", Static).update(
                     f"{spinner_frame()} Checking for git-fixes: {self.gitfix_check_text}")
+            for name, keys in self.busy_rows.items():
+                table = self.table(name)
+                for key in keys:
+                    if key in self.busy_marks and key in table.rows:
+                        table.update_cell(key, table.ordered_columns[0].key, self.busy_cell(key, ""))
         except NoMatches:  # starting up or closing: no tabs to turn
             return
         self.spinning = busy
+
+    def show_busy_rows(self, name: str, keys: set[str]) -> None:
+        """A check stored rows or moved on: the list again, with a spinner on the rows in ``keys``."""
+        self.busy_rows[name] = keys
+        try:
+            if name == "cves":
+                self.populate_cves(self.store.annotations())
+            else:
+                self.populate_gitfixes(self.store.annotations())
+            self.update_detail()
+        except NoMatches:  # closing while a check runs
+            pass
+
+    def busy_cell(self, key: str, marks: Text | str) -> Text:
+        """A row's first cell: a spinner while a check works on it, then its marks."""
+        if marks:
+            self.busy_marks[key] = Text(marks) if isinstance(marks, str) else marks
+        marks = self.busy_marks.get(key, Text())
+        busy = any(key in keys for keys in self.busy_rows.values())
+        return Text(spinner_frame() if busy else " ", style="bold cyan") + marks
 
     @work(group="gitfix-states", exclusive=True, exit_on_error=False)
     async def update_gitfix_states(self) -> None:
@@ -723,8 +758,8 @@ class Dashboard(App):
             # One word when the branches agree; the details have each.
             applies = Text(" ").join(Text(r or "?", style=gitfixes.APPLIES_STYLES[r])
                                      for r in dict.fromkeys(item.extra["apply"].values()))
-            marks = Text("● " if item.key in self.gitfix_selected else "  ", style="bold green")
-            rows.append((marks + self.markers(item.key, annotations=annotations), item.id,
+            marks = Text("●" if item.key in self.gitfix_selected else " ", style="bold green")
+            rows.append((self.busy_cell(item.key, marks + self.markers(item.key, annotations=annotations)), item.id,
                          Text(item.extra["category"]), "yes" if item.extra["stable"] else "", applies, branches,
                          Text(f"{item.extra['cve']} ".lstrip(), style="bold red") + Text(truncate(item.title)),
                          short_time(item.updated)))
@@ -924,7 +959,7 @@ class Dashboard(App):
             title.append(truncate(item.title.split(": ", 2)[-1], 60),
                          style="bold" if item.attention else "dim" if owner else "")
             deadline = item.extra["deadline"]
-            rows.append((self.markers(item.key, item.attention, annotations),
+            rows.append((self.busy_cell(item.key, self.markers(item.key, item.attention, annotations)),
                          Text(item.id, style="dim" if owner and not item.attention else ""),
                          item.extra["bug"], item.priority,
                          Text(deadline["text"], style=kernel.DEADLINE_STYLES[deadline["state"]]), branches, title))
